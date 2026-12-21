@@ -10,16 +10,27 @@ import {
 } from "./store.mjs";
 
 export const USAGE_URL =
-  process.env.CODEX_ACCT_USAGE_URL || "https://chatgpt.com/backend-api/wham/usage";
+  process.env.CODEX_ACCT_USAGE_URL ||
+  "https://chatgpt.com/backend-api/wham/usage";
 const REQUEST_TIMEOUT_MS = 6000;
 
 export function isUsageLimited(usage) {
   if (!usage || !usage.ok) return false;
-  if (usage.allowed === false || usage.limitReached === true || usage.overageLimitReached === true) {
+  if (
+    usage.allowed === false ||
+    usage.limitReached === true ||
+    usage.overageLimitReached === true ||
+    usage.rateLimitReachedType
+  ) {
     return true;
   }
-  if (usage.primary?.usedPercent !== null && usage.primary?.usedPercent >= 100) return true;
-  if (usage.secondary?.usedPercent !== null && usage.secondary?.usedPercent >= 100) return true;
+  if (usage.primary?.usedPercent !== null && usage.primary?.usedPercent >= 100)
+    return true;
+  if (
+    usage.secondary?.usedPercent !== null &&
+    usage.secondary?.usedPercent >= 100
+  )
+    return true;
   return false;
 }
 
@@ -30,7 +41,8 @@ export function usageResetSeconds(usage) {
   for (const win of [usage.primary, usage.secondary]) {
     if (!win) continue;
     if (win.resetAt && win.resetAt > now) candidates.push(win.resetAt - now);
-    else if (win.resetAfterSeconds && win.resetAfterSeconds > 0) candidates.push(win.resetAfterSeconds);
+    else if (win.resetAfterSeconds && win.resetAfterSeconds > 0)
+      candidates.push(win.resetAfterSeconds);
   }
   return candidates.length > 0 ? Math.min(...candidates) : 1800;
 }
@@ -56,9 +68,13 @@ function parseWindow(raw) {
   return {
     usedPercent: typeof raw.used_percent === "number" ? raw.used_percent : null,
     limitWindowSeconds:
-      typeof raw.limit_window_seconds === "number" ? Math.floor(raw.limit_window_seconds) : null,
+      typeof raw.limit_window_seconds === "number"
+        ? Math.floor(raw.limit_window_seconds)
+        : null,
     resetAfterSeconds:
-      typeof raw.reset_after_seconds === "number" ? Math.floor(raw.reset_after_seconds) : null,
+      typeof raw.reset_after_seconds === "number"
+        ? Math.floor(raw.reset_after_seconds)
+        : null,
     resetAt: typeof raw.reset_at === "number" ? Math.floor(raw.reset_at) : null,
   };
 }
@@ -90,7 +106,11 @@ export async function fetchUsage(meta, timeoutMs = REQUEST_TIMEOUT_MS) {
 
   if (!res.ok) {
     if (res.status === 401 || res.status === 403) {
-      return { ok: false, httpStatus: res.status, error: "Token expired (refresh needed)" };
+      return {
+        ok: false,
+        httpStatus: res.status,
+        error: "Token expired (refresh needed)",
+      };
     }
     return { ok: false, httpStatus: res.status, error: `HTTP ${res.status}` };
   }
@@ -105,21 +125,38 @@ export async function fetchUsage(meta, timeoutMs = REQUEST_TIMEOUT_MS) {
     return { ok: false, error: "Unexpected usage payload" };
   }
 
-  const rl = body.rate_limit && typeof body.rate_limit === "object" ? body.rate_limit : {};
-  const cr = body.credits && typeof body.credits === "object" ? body.credits : {};
+  const rl =
+    body.rate_limit && typeof body.rate_limit === "object"
+      ? body.rate_limit
+      : {};
+  const cr =
+    body.credits && typeof body.credits === "object" ? body.credits : {};
+  const reachedRaw = body.rate_limit_reached_type;
+  const reachedType =
+    typeof reachedRaw === "string"
+      ? reachedRaw
+      : reachedRaw &&
+          typeof reachedRaw === "object" &&
+          typeof reachedRaw.type === "string"
+        ? reachedRaw.type
+        : "";
 
   return {
     ok: true,
     planType: String(body.plan_type || meta.planClaim || ""),
     allowed: typeof rl.allowed === "boolean" ? rl.allowed : null,
-    limitReached: typeof rl.limit_reached === "boolean" ? rl.limit_reached : null,
+    limitReached:
+      typeof rl.limit_reached === "boolean" ? rl.limit_reached : null,
     primary: parseWindow(rl.primary_window),
     secondary: parseWindow(rl.secondary_window),
     hasCredits: typeof cr.has_credits === "boolean" ? cr.has_credits : null,
     unlimited: typeof cr.unlimited === "boolean" ? cr.unlimited : null,
     overageLimitReached:
-      typeof cr.overage_limit_reached === "boolean" ? cr.overage_limit_reached : null,
+      typeof cr.overage_limit_reached === "boolean"
+        ? cr.overage_limit_reached
+        : null,
     balance: cr.balance ?? null,
+    rateLimitReachedType: reachedType,
     fetchedAt: Date.now(),
   };
 }
@@ -132,7 +169,8 @@ export async function collectSnapshots({ fetchRemote = true } = {}) {
   const liveExists = fs.existsSync(live);
 
   const items = names.map((name) => {
-    const filePath = name === active && liveExists ? live : profileAuthPath(name);
+    const filePath =
+      name === active && liveExists ? live : profileAuthPath(name);
     return {
       name,
       active: name === active,
@@ -207,7 +245,9 @@ export function formatDuration(seconds) {
 export function windowResetStr(win) {
   if (!win) return "";
   if (win.resetAt) {
-    return formatDuration(Math.max(0, win.resetAt - Math.floor(Date.now() / 1000)));
+    return formatDuration(
+      Math.max(0, win.resetAt - Math.floor(Date.now() / 1000)),
+    );
   }
   if (win.resetAfterSeconds !== null && win.resetAfterSeconds !== undefined) {
     return formatDuration(win.resetAfterSeconds);
@@ -223,21 +263,25 @@ export function makeBar(percent, width = 8) {
 }
 
 export function formatWindowCell(win, barWidth = 8) {
-  if (!win || win.usedPercent === null || win.usedPercent === undefined) return "-";
+  if (!win || win.usedPercent === null || win.usedPercent === undefined)
+    return "-";
   const rst = windowResetStr(win);
   const pct = String(Math.round(win.usedPercent)).padStart(3, " ");
   return `[${makeBar(win.usedPercent, barWidth)}] ${pct}%${rst ? ` (${rst})` : ""}`;
 }
 
 export function formatStatusCell(snap) {
-  if (snap.cooldownSec > 0) return `COOLDOWN (${formatDuration(snap.cooldownSec)})`;
+  if (snap.cooldownSec > 0)
+    return `COOLDOWN (${formatDuration(snap.cooldownSec)})`;
   const u = snap.usage;
   if (!u) return snap.meta.expired ? "EXPIRED" : "OK (offline)";
   if (!u.ok) return u.error;
   if (u.limitReached || u.allowed === false) return "LIMIT REACHED";
   if (u.overageLimitReached) return "OVERAGE CAP";
+  if (u.rateLimitReachedType) return "LIMIT REACHED";
   if (u.unlimited) return "OK (unlimited)";
-  if (u.hasCredits && u.balance !== null && u.balance !== undefined) return `OK (bal:${u.balance})`;
+  if (u.hasCredits && u.balance !== null && u.balance !== undefined)
+    return `OK (bal:${u.balance})`;
   return "OK";
 }
 

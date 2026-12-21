@@ -334,6 +334,18 @@ test("scoring picks healthiest account and status json hides tokens", () => {
           primary: { usedPercent: 14 },
         },
       },
+      {
+        name: "seat4",
+        active: false,
+        cooldownSec: 0,
+        usage: {
+          ok: true,
+          allowed: true,
+          limitReached: false,
+          rateLimitReachedType: "workspace_member_credits_depleted",
+          primary: { usedPercent: 5 },
+        },
+      },
     ]);
     assert.equal(best.name, "seat3");
 
@@ -440,6 +452,9 @@ test("auto interactive session fails over mid-session when usage API confirms li
             reset_after_seconds: 900,
           },
         },
+        rate_limit_reached_type: seat1Limited
+          ? { type: "workspace_member_credits_depleted", details: null }
+          : null,
         credits: {
           has_credits: true,
           unlimited: false,
@@ -483,9 +498,11 @@ const acct = auth.tokens.account_id;
 if (acct === "acct-111") {
   fs.writeFileSync(process.env.FLAG_FILE, "1");
   setTimeout(() => {
-    console.log("You've hit your usage limit. Try again later.");
+    console.log("Your workspace is out of credits. Ask your workspace owner to refill in order to continue.");
+    console.log("Usage limit reached");
+    console.log("Request a limit increase from your owner to continue using codex. Request increase?");
   }, 150);
-  // Stay alive until watcher gracefully terminates us.
+  // Stay alive at the interactive prompt until watcher gracefully terminates us.
   setTimeout(() => process.exit(0), 10000);
 } else {
   console.log("RESUMED_OK", acct, process.argv.slice(2).join(" "));
@@ -608,7 +625,7 @@ setTimeout(() => process.exit(0), 10000);
   }
 });
 
-test("auto verifies limits for its own seat when live login switches mid-session", async () => {
+test("auto follows a mid-session live login switch and fails over to the healthy seat", async () => {
   const { root, codexDir, env } = makeEnv();
   const flagFile = path.join(root, "seat2_running");
   let seat1Limited = false;
@@ -684,6 +701,7 @@ import path from "node:path";
 const auth = JSON.parse(fs.readFileSync(path.join(process.env.CODEX_HOME, "auth.json"), "utf8"));
 if (auth.tokens.refresh_token === "rt-b") {
   fs.writeFileSync(process.env.SWITCH_FLAG_FILE, "1");
+  console.log("RUN", auth.tokens.refresh_token, process.argv.slice(2).join(" "));
   setTimeout(() => console.log("You've hit your usage limit. Try again later."), 600);
   setTimeout(() => {
     console.log("DONE_SEAT2");
@@ -718,24 +736,28 @@ if (auth.tokens.refresh_token === "rt-b") {
       SWITCH_FLAG_FILE: flagFile,
     });
     assert.equal(
-      fs.readFileSync(live, "utf8").includes('"refresh_token":"rt-a"'),
+      fs.readFileSync(live, "utf8").includes('"refresh_token":"rt-b"'),
       true,
-      "external switch to seat1 must stay in place",
+      "auto must switch back to the healthy seat2",
     );
     assert.equal(res.status, 0, res.stderr + res.stdout);
+    assert.match(
+      res.stdout,
+      /RUN rt-b resume --last Continue from where you stopped\./,
+    );
     assert.match(res.stdout, /DONE_SEAT2/);
+    assert.match(res.stderr, /'seat1' hit limit -> switched to 'seat2'/);
     assert.doesNotMatch(res.stderr, /'seat2' hit its limit/);
     assert.doesNotMatch(res.stderr, /STOPPED:/);
     const statePath = path.join(env.CODEX_ACCT_STORE, "state.json");
-    if (fs.existsSync(statePath)) {
-      const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
-      assert.equal("seat2" in (state.cooldowns || {}), false);
-    }
+    const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    assert.ok((state.cooldowns || {}).seat1 > 0);
+    assert.equal("seat2" in (state.cooldowns || {}), false);
     const status = JSON.parse(
       runCli(["status", "--offline", "--json"], env).stdout,
     );
-    assert.equal(status.find((s) => s.name === "seat1").active, true);
-    assert.equal(status.find((s) => s.name === "seat2").active, false);
+    assert.equal(status.find((s) => s.name === "seat1").active, false);
+    assert.equal(status.find((s) => s.name === "seat2").active, true);
   } finally {
     clearInterval(switchTimer);
     server.close();

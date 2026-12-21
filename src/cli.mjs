@@ -27,7 +27,7 @@ import {
 } from "./usage.mjs";
 
 const RATE_LIMIT_RE =
-  /rate[\s_-]?limit|usage[\s_-]?limit|too many requests|\b429\b|quota exceeded|limit reached|credit.*exhaust/i;
+  /rate[\s_-]?limit|usage[\s_-]?limit|too many requests|\b429\b|quota exceeded|limit reached|credit.*exhaust|out of credits|credit limit|add credits|credits? depleted|request a limit increase/i;
 const ENCRYPTED_CONTENT_RE = /invalid_encrypted_content/i;
 
 function printHelp() {
@@ -82,7 +82,8 @@ export function printStatusTable(snaps, asJson = false) {
   console.log("-".repeat(hdr.length + 6));
   for (const s of snaps) {
     const mark = s.active ? "*" : " ";
-    const ident = s.meta.email || (s.meta.accountId ? s.meta.accountId.slice(0, 12) : "-");
+    const ident =
+      s.meta.email || (s.meta.accountId ? s.meta.accountId.slice(0, 12) : "-");
     const plan = s.usage?.planType || s.meta.planClaim || "-";
     const pCell = formatWindowCell(s.usage?.primary);
     const sCell = formatWindowCell(s.usage?.secondary);
@@ -170,7 +171,10 @@ async function runExecWithFailover(execArgs) {
     const snaps = await collectSnapshots({ fetchRemote: true });
     const nxt = pickBestAccount(snaps, tried);
     if (!nxt || scoreAccount(nxt)[0] >= 4) {
-      notifyAllLimited(snaps, `'${active}' hit its limit and no healthy fallback account is available.`);
+      notifyAllLimited(
+        snaps,
+        `'${active}' hit its limit and no healthy fallback account is available.`,
+      );
       return code;
     }
 
@@ -205,7 +209,8 @@ export async function main(argv) {
       }
       const launchArgs = await runTui({ fetchRemote: !offline });
       if (launchArgs !== null) {
-        const resumeOnStart = launchArgs[0] === "resume" && launchArgs[1] === "--last";
+        const resumeOnStart =
+          launchArgs[0] === "resume" && launchArgs[1] === "--last";
         return await runAutoSession({
           initialArgs: resumeOnStart ? launchArgs.slice(2) : launchArgs,
           resumeOnStart,
@@ -242,7 +247,9 @@ export async function main(argv) {
     if (cmd === "use" || cmd === "switch") {
       const name = args[0];
       const meta = await withStoreLock(() => switchTo(name));
-      console.log(`Switched active Codex account to '${name}' (${whoLabel(meta)}).`);
+      console.log(
+        `Switched active Codex account to '${name}' (${whoLabel(meta)}).`,
+      );
       return 0;
     }
 
@@ -252,13 +259,20 @@ export async function main(argv) {
       const doFork = args.includes("--fork");
       const snaps = await collectSnapshots({ fetchRemote: !offline });
       if (snaps.length < 2) {
-        throw new Error("Need at least 2 saved accounts to switch to the next one.");
+        throw new Error(
+          "Need at least 2 saved accounts to switch to the next one.",
+        );
       }
       const current = detectActiveProfile();
-      const nxt = pickBestAccount(snaps, current ? new Set([current]) : new Set());
+      const nxt = pickBestAccount(
+        snaps,
+        current ? new Set([current]) : new Set(),
+      );
       if (!nxt) throw new Error("No alternate account found.");
       const meta = await withStoreLock(() => switchTo(nxt.name));
-      console.log(`Switched active Codex account to '${nxt.name}' (${whoLabel(meta)}).`);
+      console.log(
+        `Switched active Codex account to '${nxt.name}' (${whoLabel(meta)}).`,
+      );
       if (doResume) return launchCodex(["resume", "--last"]);
       if (doFork) return launchCodex(["fork", "--last"]);
       return 0;

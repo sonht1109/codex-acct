@@ -317,6 +317,15 @@ export function sameAccountIdentity(a, b) {
   );
 }
 
+export function findProfileByMeta(meta) {
+  if (!meta) return null;
+  for (const name of listProfileNames()) {
+    if (sameAccountIdentity(meta, parseAuthMeta(profileAuthPath(name))))
+      return name;
+  }
+  return null;
+}
+
 export function detectActiveProfile() {
   const live = liveAuthPath();
   const recorded = getRecordedActive();

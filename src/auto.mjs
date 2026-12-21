@@ -5,11 +5,11 @@ import path from "node:path";
 import {
   detectActiveProfile,
   findCodexBin,
+  findProfileByMeta,
   liveAuthPath,
   markCooldown,
   parseAuthMeta,
   profileAuthPath,
-  sameAccountIdentity,
   switchTo,
   syncThreadHistoryOwner,
   withStoreLock,
@@ -28,11 +28,11 @@ import {
 
 // Matches broad limit mentions in terminal output to trigger immediate API verification.
 const TRIGGER_LIMIT_RE =
-  /you'?ve hit your usage limit|usage[\s_-]?limit|rate[\s_-]?limit|too many requests|\b429\b|quota exceeded|limit reached|overage limit|credit.*exhaust/i;
+  /you'?ve hit your usage limit|usage[\s_-]?limit|rate[\s_-]?limit|too many requests|\b429\b|quota exceeded|limit reached|overage limit|credit.*exhaust|out of credits|workspace[^\n]*credit limit|credit limit|add credits|credits? depleted|workspace_member_credits_depleted|request a limit increase/i;
 
 // Matches explicit Codex limit banners only (used if usage API is unreachable).
 const STRICT_BANNER_RE =
-  /you'?ve hit your usage limit|usage limit reached|overage limit reached|credits? exhausted/i;
+  /you'?ve hit your usage limit|usage limit reached|overage limit reached|credits? exhausted|out of credits|credit limit|add credits|credits? depleted|request a limit increase/i;
 
 const ENCRYPTED_CONTENT_RE = /invalid_encrypted_content/i;
 const ANSI_ESCAPE_RE =
@@ -73,35 +73,35 @@ function readNewLogChunk(logPath, offset) {
   }
 }
 
-// Pick the freshest credentials of the account this attempt was launched with.
-function resolveAttemptMeta(attempt) {
+// Codex reads ~/.codex/auth.json while it runs, so a mid-session account switch
+// changes the account it uses. Resolve that account for limit checks.
+function resolveEffectiveAccount(attempt) {
   const live = liveAuthPath();
-  const sources = [attempt.meta];
-  if (attempt.name && fs.existsSync(profileAuthPath(attempt.name))) {
-    sources.push(parseAuthMeta(profileAuthPath(attempt.name)));
-  }
   if (fs.existsSync(live)) {
-    sources.push(parseAuthMeta(live));
-  }
-  let best = attempt.meta;
-  for (const candidate of sources) {
-    if (!sameAccountIdentity(candidate, attempt.meta)) continue;
-    if ((candidate.accessExp ?? 0) > (best.accessExp ?? 0)) {
-      best = candidate;
+    const meta = parseAuthMeta(live);
+    if (meta.accessToken) {
+      return { name: findProfileByMeta(meta) || attempt.name, meta };
     }
   }
-  return best;
+  if (attempt.name && fs.existsSync(profileAuthPath(attempt.name))) {
+    return {
+      name: attempt.name,
+      meta: parseAuthMeta(profileAuthPath(attempt.name)),
+    };
+  }
+  return { name: attempt.name, meta: attempt.meta };
 }
 
 async function verifyActiveLimited(attempt, recentCleanText) {
-  const meta = resolveAttemptMeta(attempt);
-  if (meta.accessToken) {
-    const usage = await fetchUsage(meta);
+  const effective = resolveEffectiveAccount(attempt);
+  if (effective.meta.accessToken) {
+    const usage = await fetchUsage(effective.meta);
     if (usage.ok) {
       return {
         limited: isUsageLimited(usage),
         resetSec: usageResetSeconds(usage),
         confirmedByApi: true,
+        name: effective.name,
       };
     }
   }
@@ -110,6 +110,7 @@ async function verifyActiveLimited(attempt, recentCleanText) {
     limited: STRICT_BANNER_RE.test(recentCleanText),
     resetSec: 1800,
     confirmedByApi: false,
+    name: effective.name,
   };
 }
 
@@ -370,9 +371,10 @@ export async function runAutoSession({
       return res.code;
     }
 
-    tried.add(attempt.name);
+    const limitName = res.limitTriggered.name || attempt.name;
+    tried.add(limitName);
     await withStoreLock(() =>
-      markCooldown(attempt.name, res.limitTriggered.resetSec || 1800),
+      markCooldown(limitName, res.limitTriggered.resetSec || 1800),
     );
 
     const freshSnaps = await collectSnapshots({ fetchRemote: true });
@@ -380,14 +382,14 @@ export async function runAutoSession({
     if (!nxt || scoreAccount(nxt)[0] >= 4) {
       notifyAllLimited(
         freshSnaps,
-        `'${attempt.name}' hit its limit and no healthy fallback account is available.`,
+        `'${limitName}' hit its limit and no healthy fallback account is available.`,
       );
       return 0;
     }
 
     const meta = await withStoreLock(() => switchTo(nxt.name));
     console.error(
-      `\n[codex-acct] '${attempt.name}' hit limit -> switched to '${nxt.name}' (${whoLabel(meta)}). Resuming session...\n`,
+      `\n[codex-acct] '${limitName}' hit limit -> switched to '${nxt.name}' (${whoLabel(meta)}). Resuming session...\n`,
     );
     forkRetried = false;
     currentArgs = continuePrompt
