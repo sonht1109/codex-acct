@@ -1,0 +1,16 @@
+{
+  "name": "codex-acct",
+  "version": "0.1.0",
+  "description": "Lightweight multi-account switcher and TUI for Codex CLI with shared session history.",
+  "type": "module",
+  "bin": {
+    "codex-acct": "./bin/codex-acct.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "install-bin": "mkdir -p \"$HOME/.local/bin\" && ln -sf \"$PWD/bin/codex-acct.mjs\" \"$HOME/.local/bin/codex-acct\""
+  }
+}

@@ -1,0 +1,436 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { pickBestAccount } from "../src/usage.mjs";
+
+const BIN = path.resolve(import.meta.dirname, "../bin/codex-acct.mjs");
+
+function makeJwt(payload) {
+  const hdr = Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url");
+  const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  return `${hdr}.${body}.sig`;
+}
+
+function makeAuthJson(email, accountId, refreshToken, plan = "enterprise") {
+  const exp = Math.floor(Date.now() / 1000) + 3600;
+  const idToken = makeJwt({
+    email,
+    "https://api.openai.com/auth": {
+      chatgpt_account_id: accountId,
+      chatgpt_plan_type: plan,
+    },
+  });
+  const accessToken = makeJwt({ exp, email });
+  return JSON.stringify({
+    auth_mode: "chatgpt",
+    tokens: {
+      access_token: accessToken,
+      refresh_token: refreshToken,
+      id_token: idToken,
+      account_id: accountId,
+    },
+    last_refresh: "2026-12-21T00:00:00Z",
+  });
+}
+
+function makeEnv() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-acct-test-"));
+  const codexDir = path.join(root, "codex_home");
+  const storeDir = path.join(root, "acct_store");
+  fs.mkdirSync(codexDir, { mode: 0o700 });
+  const env = {
+    ...process.env,
+    CODEX_HOME: codexDir,
+    CODEX_ACCT_STORE: storeDir,
+    CODEX_ACCT_SKIP_DAEMON: "1",
+  };
+  return { root, codexDir, storeDir, env };
+}
+
+function runCli(args, env) {
+  return spawnSync(process.execPath, [BIN, ...args], { env, encoding: "utf8" });
+}
+
+function runCliAsync(args, env) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [BIN, ...args], { env });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+    child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+    child.on("close", (status) => resolve({ status, stdout, stderr }));
+  });
+}
+
+test("save, switch, token sync-back, and secret file permissions", () => {
+  const { root, codexDir, storeDir, env } = makeEnv();
+  try {
+    const live = path.join(codexDir, "auth.json");
+    fs.writeFileSync(live, makeAuthJson("a@biz.com", "acct-111", "rt-a-v1"));
+    assert.equal(runCli(["save", "seat1"], env).status, 0);
+
+    fs.writeFileSync(live, makeAuthJson("b@biz.com", "acct-222", "rt-b-v1"));
+    assert.equal(runCli(["save", "seat2"], env).status, 0);
+
+    // Simulate Codex rotating seat2's refresh token in place.
+    fs.writeFileSync(live, makeAuthJson("b@biz.com", "acct-222", "rt-b-v2-rotated"));
+
+    const sw = runCli(["use", "seat1"], env);
+    assert.equal(sw.status, 0, sw.stderr);
+
+    const savedSeat2 = JSON.parse(
+      fs.readFileSync(path.join(storeDir, "profiles", "seat2", "auth.json"), "utf8"),
+    );
+    assert.equal(savedSeat2.tokens.refresh_token, "rt-b-v2-rotated");
+
+    const liveNow = JSON.parse(fs.readFileSync(live, "utf8"));
+    assert.equal(liveNow.tokens.refresh_token, "rt-a-v1");
+
+    assert.equal(fs.statSync(live).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(storeDir).mode & 0o777, 0o700);
+
+    // Untracked live auth gets backed up as _unsaved_* and can be removed with rm.
+    fs.writeFileSync(live, makeAuthJson("c@biz.com", "acct-333", "rt-c"));
+    assert.equal(runCli(["use", "seat2"], env).status, 0);
+    const unsaved = fs
+      .readdirSync(path.join(storeDir, "profiles"))
+      .find((n) => n.startsWith("_unsaved_"));
+    assert.ok(unsaved);
+    assert.equal(runCli(["rm", unsaved], env).status, 0);
+    assert.ok(!fs.existsSync(path.join(storeDir, "profiles", unsaved)));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("add rolls back on login failure and saves on success", () => {
+  const { root, codexDir, storeDir, env } = makeEnv();
+  try {
+    const fakeBin = path.join(root, "bin");
+    fs.mkdirSync(fakeBin);
+    const fakeCodex = path.join(fakeBin, "codex");
+    fs.writeFileSync(
+      fakeCodex,
+      `#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+if (process.env.FAIL_LOGIN === "1") process.exit(1);
+fs.writeFileSync(path.join(process.env.CODEX_HOME, "auth.json"), process.env.NEW_AUTH);
+`,
+    );
+    fs.chmodSync(fakeCodex, 0o755);
+
+    const live = path.join(codexDir, "auth.json");
+    fs.writeFileSync(live, makeAuthJson("a@biz.com", "acct-111", "rt-a-orig"));
+    assert.equal(runCli(["save", "seat1"], env).status, 0);
+
+    const failRes = runCli(["add", "seat2"], {
+      ...env,
+      PATH: `${fakeBin}:${env.PATH}`,
+      FAIL_LOGIN: "1",
+    });
+    assert.notEqual(failRes.status, 0);
+    assert.equal(JSON.parse(fs.readFileSync(live, "utf8")).tokens.refresh_token, "rt-a-orig");
+
+    const okRes = runCli(["add", "seat2"], {
+      ...env,
+      PATH: `${fakeBin}:${env.PATH}`,
+      FAIL_LOGIN: "0",
+      NEW_AUTH: makeAuthJson("b@biz.com", "acct-222", "rt-b-new"),
+    });
+    assert.equal(okRes.status, 0, okRes.stderr);
+    assert.equal(JSON.parse(fs.readFileSync(live, "utf8")).tokens.refresh_token, "rt-b-new");
+    assert.ok(fs.existsSync(path.join(storeDir, "profiles", "seat2", "auth.json")));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("scoring picks healthiest account and status json hides tokens", () => {
+  const { root, codexDir, env } = makeEnv();
+  try {
+    const best = pickBestAccount([
+      {
+        name: "seat1",
+        active: true,
+        cooldownSec: 0,
+        usage: { ok: true, allowed: false, limitReached: true },
+      },
+      {
+        name: "seat2",
+        active: false,
+        cooldownSec: 0,
+        usage: { ok: true, allowed: true, limitReached: false, primary: { usedPercent: 82 } },
+      },
+      {
+        name: "seat3",
+        active: false,
+        cooldownSec: 0,
+        usage: { ok: true, allowed: true, limitReached: false, primary: { usedPercent: 14 } },
+      },
+    ]);
+    assert.equal(best.name, "seat3");
+
+    fs.writeFileSync(path.join(codexDir, "auth.json"), makeAuthJson("a@biz.com", "acct-111", "rt-secret"));
+    runCli(["save", "seat1"], env);
+
+    const st = runCli(["status", "--offline", "--json"], env);
+    assert.equal(st.status, 0, st.stderr);
+    const parsed = JSON.parse(st.stdout);
+    assert.equal(parsed[0].name, "seat1");
+    assert.equal(parsed[0].plan, "enterprise");
+    assert.ok(!st.stdout.includes("rt-secret"));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("exec auto-fails over on rate limit and resumes", () => {
+  const { root, codexDir, env } = makeEnv();
+  try {
+    const fakeBin = path.join(root, "bin");
+    fs.mkdirSync(fakeBin);
+    const fakeCodex = path.join(fakeBin, "codex");
+    fs.writeFileSync(
+      fakeCodex,
+      `#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+const auth = JSON.parse(fs.readFileSync(path.join(process.env.CODEX_HOME, "auth.json"), "utf8"));
+const acct = auth.tokens.account_id;
+if (acct === "acct-111") {
+  console.error("Error: 429 rate limit reached");
+  process.exit(1);
+}
+console.log("SUCCESS", acct, process.argv.slice(2).join(" "));
+`,
+    );
+    fs.chmodSync(fakeCodex, 0o755);
+
+    const live = path.join(codexDir, "auth.json");
+    fs.writeFileSync(live, makeAuthJson("a@biz.com", "acct-111", "rt-a"));
+    runCli(["save", "seat1"], env);
+    fs.writeFileSync(live, makeAuthJson("b@biz.com", "acct-222", "rt-b"));
+    runCli(["save", "seat2"], env);
+    runCli(["use", "seat1"], env);
+
+    const res = runCli(["exec", "hello"], { ...env, PATH: `${fakeBin}:${env.PATH}` });
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    assert.match(res.stdout, /SUCCESS acct-222 exec resume --last/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function startMockUsageServer(usageByAccount) {
+  return new Promise((resolve) => {
+    const server = http.createServer((req, res) => {
+      const acctId = req.headers["chatgpt-account-id"] || "";
+      const payload = usageByAccount[acctId] || {
+        plan_type: "enterprise",
+        rate_limit: { allowed: true, limit_reached: false, primary_window: { used_percent: 10 } },
+        credits: { has_credits: true, unlimited: false, overage_limit_reached: false },
+      };
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(payload));
+    });
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      resolve({ server, url: `http://127.0.0.1:${port}/usage` });
+    });
+  });
+}
+
+test("auto interactive session fails over mid-session when usage API confirms limit", async () => {
+  const { root, codexDir, env } = makeEnv();
+  let seat1Limited = false;
+  const usageByAccount = {
+    get "acct-111"() {
+      return {
+        plan_type: "enterprise",
+        rate_limit: {
+          allowed: !seat1Limited,
+          limit_reached: seat1Limited,
+          primary_window: { used_percent: seat1Limited ? 100 : 10, reset_after_seconds: 900 },
+        },
+        credits: { has_credits: true, unlimited: false, overage_limit_reached: false },
+      };
+    },
+    "acct-222": {
+      plan_type: "enterprise",
+      rate_limit: {
+        allowed: true,
+        limit_reached: false,
+        primary_window: { used_percent: 25, reset_after_seconds: 3600 },
+      },
+      credits: { has_credits: true, unlimited: false, overage_limit_reached: false },
+    },
+  };
+
+  const { server, url } = await startMockUsageServer(usageByAccount);
+  const flagFile = path.join(root, "seat1_hit");
+  // Flip seat1 to limited as soon as fake codex writes the marker file.
+  const flipTimer = setInterval(() => {
+    if (fs.existsSync(flagFile)) seat1Limited = true;
+  }, 50);
+
+  try {
+    const fakeBin = path.join(root, "bin");
+    fs.mkdirSync(fakeBin);
+    const fakeCodex = path.join(fakeBin, "codex");
+    fs.writeFileSync(
+      fakeCodex,
+      `#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+const auth = JSON.parse(fs.readFileSync(path.join(process.env.CODEX_HOME, "auth.json"), "utf8"));
+const acct = auth.tokens.account_id;
+if (acct === "acct-111") {
+  fs.writeFileSync(process.env.FLAG_FILE, "1");
+  setTimeout(() => {
+    console.log("You've hit your usage limit. Try again later.");
+  }, 150);
+  // Stay alive until watcher gracefully terminates us.
+  setTimeout(() => process.exit(0), 10000);
+} else {
+  console.log("RESUMED_OK", acct, process.argv.slice(2).join(" "));
+  process.exit(0);
+}
+`,
+    );
+    fs.chmodSync(fakeCodex, 0o755);
+
+    const live = path.join(codexDir, "auth.json");
+    fs.writeFileSync(live, makeAuthJson("a@biz.com", "acct-111", "rt-a"));
+    runCli(["save", "seat1"], env);
+    fs.writeFileSync(live, makeAuthJson("b@biz.com", "acct-222", "rt-b"));
+    runCli(["save", "seat2"], env);
+    runCli(["use", "seat1"], env);
+
+    const res = await runCliAsync(["auto", "--poll", "1"], {
+      ...env,
+      PATH: `${fakeBin}:${env.PATH}`,
+      CODEX_ACCT_USAGE_URL: url,
+      CODEX_ACCT_FORCE_PTY: "1",
+      FLAG_FILE: flagFile,
+    });
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    assert.match(res.stdout, /RESUMED_OK acct-222 resume --last Continue from where you stopped\./);
+    assert.match(res.stderr, /'seat1' hit limit -> switched to 'seat2'/);
+  } finally {
+    clearInterval(flipTimer);
+    server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("auto session ignores false-positive 'rate limit' text when account is healthy", async () => {
+  const { root, codexDir, env } = makeEnv();
+  const { server, url } = await startMockUsageServer({
+    "acct-111": {
+      plan_type: "enterprise",
+      rate_limit: { allowed: true, limit_reached: false, primary_window: { used_percent: 15 } },
+      credits: { has_credits: true, unlimited: false, overage_limit_reached: false },
+    },
+    "acct-222": {
+      plan_type: "enterprise",
+      rate_limit: { allowed: true, limit_reached: false, primary_window: { used_percent: 50 } },
+      credits: { has_credits: true, unlimited: false, overage_limit_reached: false },
+    },
+  });
+
+  try {
+    const fakeBin = path.join(root, "bin");
+    fs.mkdirSync(fakeBin);
+    const fakeCodex = path.join(fakeBin, "codex");
+    fs.writeFileSync(
+      fakeCodex,
+      `#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+const auth = JSON.parse(fs.readFileSync(path.join(process.env.CODEX_HOME, "auth.json"), "utf8"));
+console.log("Discussing HTTP 429 rate limit handling in Express middleware...");
+setTimeout(() => {
+  console.log("DONE_CLEAN", auth.tokens.account_id);
+  process.exit(0);
+}, 700);
+`,
+    );
+    fs.chmodSync(fakeCodex, 0o755);
+
+    const live = path.join(codexDir, "auth.json");
+    fs.writeFileSync(live, makeAuthJson("a@biz.com", "acct-111", "rt-a"));
+    runCli(["save", "seat1"], env);
+    fs.writeFileSync(live, makeAuthJson("b@biz.com", "acct-222", "rt-b"));
+    runCli(["save", "seat2"], env);
+
+    const res = await runCliAsync(["auto", "--poll", "0"], {
+      ...env,
+      PATH: `${fakeBin}:${env.PATH}`,
+      CODEX_ACCT_USAGE_URL: url,
+      CODEX_ACCT_FORCE_PTY: "1",
+    });
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    assert.match(res.stdout, /DONE_CLEAN acct-111/);
+    assert.doesNotMatch(res.stderr, /hit limit -> switched/);
+  } finally {
+    server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("auto stops immediately and notifies earliest reset when all accounts are limited", async () => {
+  const { root, codexDir, env } = makeEnv();
+  const { server, url } = await startMockUsageServer({
+    "acct-111": {
+      plan_type: "enterprise",
+      rate_limit: {
+        allowed: false,
+        limit_reached: true,
+        primary_window: { used_percent: 100, reset_after_seconds: 5400 },
+      },
+      credits: { has_credits: true, unlimited: false, overage_limit_reached: false },
+    },
+    "acct-222": {
+      plan_type: "enterprise",
+      rate_limit: {
+        allowed: false,
+        limit_reached: true,
+        primary_window: { used_percent: 100, reset_after_seconds: 1200 },
+      },
+      credits: { has_credits: true, unlimited: false, overage_limit_reached: false },
+    },
+  });
+
+  try {
+    const fakeBin = path.join(root, "bin");
+    fs.mkdirSync(fakeBin);
+    const fakeCodex = path.join(fakeBin, "codex");
+    fs.writeFileSync(fakeCodex, "#!/usr/bin/env node\nconsole.log('SHOULD_NOT_RUN');\n");
+    fs.chmodSync(fakeCodex, 0o755);
+
+    const live = path.join(codexDir, "auth.json");
+    fs.writeFileSync(live, makeAuthJson("a@biz.com", "acct-111", "rt-a"));
+    runCli(["save", "seat1"], env);
+    fs.writeFileSync(live, makeAuthJson("b@biz.com", "acct-222", "rt-b"));
+    runCli(["save", "seat2"], env);
+
+    const res = await runCliAsync(["auto"], {
+      ...env,
+      PATH: `${fakeBin}:${env.PATH}`,
+      CODEX_ACCT_USAGE_URL: url,
+      CODEX_ACCT_NO_NOTIFY: "1",
+    });
+    assert.equal(res.status, 1);
+    assert.doesNotMatch(res.stdout, /SHOULD_NOT_RUN/);
+    assert.match(res.stderr, /STOPPED:/);
+    assert.match(res.stderr, /Earliest reset: 'seat2' in ~20m/);
+  } finally {
+    server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
