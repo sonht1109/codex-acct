@@ -258,17 +258,23 @@ export async function runAutoSession({
   }
 
   if (!keepCurrentOnStart) {
-    const best = pickBestAccount(snaps);
-    if (!best) {
-      throw new Error("No available account found.");
-    }
-    if (scoreAccount(best)[0] >= 4 && !forceStart) {
-      notifyAllLimited(snaps);
-      return 1;
-    }
-    if (!best.active) {
-      const meta = await withStoreLock(() => switchTo(best.name));
-      console.error(`[codex-acct] Auto-selected '${best.name}' (${whoLabel(meta)}).`);
+    const current = snaps.find((s) => s.active);
+    const currentHealthy = current && scoreAccount(current)[0] < 3;
+
+    // Stay sticky on the active account until it hits its limit or expires.
+    if (!currentHealthy) {
+      const best = pickBestAccount(snaps);
+      if (!best) {
+        throw new Error("No available account found.");
+      }
+      if (scoreAccount(best)[0] >= 4 && !forceStart) {
+        notifyAllLimited(snaps);
+        return 1;
+      }
+      if (!best.active) {
+        const meta = await withStoreLock(() => switchTo(best.name));
+        console.error(`[codex-acct] Auto-selected '${best.name}' (${whoLabel(meta)}).`);
+      }
     }
   }
 

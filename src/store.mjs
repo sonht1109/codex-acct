@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 export function codexHome() {
   const raw = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
@@ -163,6 +164,7 @@ export function parseAuthMeta(filePath) {
     return {
       authMode: "unknown",
       accountId: "",
+      userId: "",
       email: "",
       planClaim: "",
       accessToken: "",
@@ -199,6 +201,7 @@ export function parseAuthMeta(filePath) {
   if (!accountId && typeof authNs.chatgpt_account_id === "string") {
     accountId = authNs.chatgpt_account_id;
   }
+  const userId = String(authNs.chatgpt_user_id || authNs.user_id || "");
   const planClaim = typeof authNs.chatgpt_plan_type === "string" ? authNs.chatgpt_plan_type : "";
   const accessExp = typeof accessClaims.exp === "number" ? Math.floor(accessClaims.exp) : null;
   const expired = accessExp !== null && accessExp <= Math.floor(Date.now() / 1000);
@@ -206,6 +209,7 @@ export function parseAuthMeta(filePath) {
   return {
     authMode,
     accountId,
+    userId,
     email,
     planClaim,
     accessToken,
@@ -334,16 +338,27 @@ export function syncLiveBack(expectedActive) {
   const live = liveAuthPath();
   if (!fs.existsSync(live)) return null;
   const liveMeta = parseAuthMeta(live);
-  const target = expectedActive || detectActiveProfile();
 
-  if (target && fs.existsSync(profileAuthPath(target))) {
-    const targetMeta = parseAuthMeta(profileAuthPath(target));
-    const sameUser =
+  const matchesProfile = (name) => {
+    if (!name || !fs.existsSync(profileAuthPath(name))) return false;
+    const targetMeta = parseAuthMeta(profileAuthPath(name));
+    return (
       (!targetMeta.email || !liveMeta.email || targetMeta.email === liveMeta.email) &&
-      (!targetMeta.accountId || !liveMeta.accountId || targetMeta.accountId === liveMeta.accountId);
-    if (sameUser) {
-      atomicCopySecret(live, profileAuthPath(target));
-      return target;
+      (!targetMeta.accountId || !liveMeta.accountId || targetMeta.accountId === liveMeta.accountId)
+    );
+  };
+
+  const preferred = expectedActive || detectActiveProfile();
+  if (matchesProfile(preferred)) {
+    atomicCopySecret(live, profileAuthPath(preferred));
+    return preferred;
+  }
+
+  for (const name of listProfileNames()) {
+    if (name.startsWith("_unsaved_")) continue;
+    if (matchesProfile(name)) {
+      atomicCopySecret(live, profileAuthPath(name));
+      return name;
     }
   }
 
@@ -372,6 +387,55 @@ export function saveCurrent(name) {
   return parseAuthMeta(dest);
 }
 
+export function syncThreadHistoryOwner(targetMeta) {
+  if (process.env.CODEX_ACCT_NO_SYNC_THREADS === "1") return;
+  if (!targetMeta.accountId && !targetMeta.userId) return;
+
+  const home = codexHome();
+  if (!fs.existsSync(home)) return;
+
+  const dbFiles = fs
+    .readdirSync(home)
+    .filter((f) => /^state_\d+\.sqlite$/.test(f))
+    .map((f) => path.join(home, f));
+
+  for (const dbPath of dbFiles) {
+    let db;
+    try {
+      db = new DatabaseSync(dbPath);
+      const cols = new Set(
+        db
+          .prepare("PRAGMA table_info(threads)")
+          .all()
+          .map((row) => row.name),
+      );
+      const sets = [];
+      const params = [];
+      if (cols.has("creator_account_id") && targetMeta.accountId) {
+        sets.push("creator_account_id = ?");
+        params.push(targetMeta.accountId);
+      }
+      if (cols.has("creator_user_id") && targetMeta.userId) {
+        sets.push("creator_user_id = ?");
+        params.push(targetMeta.userId);
+      }
+      if (sets.length > 0) {
+        db.prepare(`UPDATE threads SET ${sets.join(", ")}`).run(...params);
+      }
+    } catch {
+      // Soft failure: never block account switching if state DB schema differs.
+    } finally {
+      if (db) {
+        try {
+          db.close();
+        } catch {
+          // Ignore close error.
+        }
+      }
+    }
+  }
+}
+
 export function switchTo(targetName) {
   validateName(targetName);
   const targetPath = profileAuthPath(targetName);
@@ -379,6 +443,7 @@ export function switchTo(targetName) {
     throw new Error(`Profile '${targetName}' does not exist.`);
   }
 
+  const targetMeta = parseAuthMeta(targetPath);
   const wasRunning = daemonIsRunning();
   if (wasRunning) daemonCmd("stop");
   try {
@@ -387,12 +452,13 @@ export function switchTo(targetName) {
       syncLiveBack(current);
     }
     atomicCopySecret(targetPath, liveAuthPath());
+    syncThreadHistoryOwner(targetMeta);
     setRecordedActive(targetName);
     clearCooldown(targetName);
   } finally {
     if (wasRunning) daemonCmd("start");
   }
-  return parseAuthMeta(targetPath);
+  return targetMeta;
 }
 
 export function addNewAccount(name, extraLoginArgs = []) {

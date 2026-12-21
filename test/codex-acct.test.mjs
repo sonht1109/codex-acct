@@ -4,6 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { pickBestAccount } from "../src/usage.mjs";
 
@@ -15,12 +16,14 @@ function makeJwt(payload) {
   return `${hdr}.${body}.sig`;
 }
 
-function makeAuthJson(email, accountId, refreshToken, plan = "enterprise") {
+function makeAuthJson(email, accountId, refreshToken, plan = "enterprise", userId = "") {
   const exp = Math.floor(Date.now() / 1000) + 3600;
+  const uid = userId || `user-${accountId}`;
   const idToken = makeJwt({
     email,
     "https://api.openai.com/auth": {
       chatgpt_account_id: accountId,
+      chatgpt_user_id: uid,
       chatgpt_plan_type: plan,
     },
   });
@@ -79,8 +82,27 @@ test("save, switch, token sync-back, and secret file permissions", () => {
     // Simulate Codex rotating seat2's refresh token in place.
     fs.writeFileSync(live, makeAuthJson("b@biz.com", "acct-222", "rt-b-v2-rotated"));
 
+    // Create a mock state_5.sqlite with seat2-owned thread to verify ownership sync on switch.
+    const dbPath = path.join(codexDir, "state_5.sqlite");
+    const db = new DatabaseSync(dbPath);
+    db.exec(
+      "CREATE TABLE threads (id TEXT PRIMARY KEY, creator_account_id TEXT, creator_user_id TEXT);",
+    );
+    db.prepare(
+      "INSERT INTO threads (id, creator_account_id, creator_user_id) VALUES (?, ?, ?)",
+    ).run("t-1", "acct-222", "user-acct-222");
+    db.close();
+
     const sw = runCli(["use", "seat1"], env);
     assert.equal(sw.status, 0, sw.stderr);
+
+    const checkDb = new DatabaseSync(dbPath);
+    const row = checkDb
+      .prepare("SELECT creator_account_id, creator_user_id FROM threads WHERE id = 't-1'")
+      .get();
+    checkDb.close();
+    assert.equal(row.creator_account_id, "acct-111");
+    assert.equal(row.creator_user_id, "user-acct-111");
 
     const savedSeat2 = JSON.parse(
       fs.readFileSync(path.join(storeDir, "profiles", "seat2", "auth.json"), "utf8"),
@@ -375,8 +397,59 @@ setTimeout(() => {
       CODEX_ACCT_FORCE_PTY: "1",
     });
     assert.equal(res.status, 0, res.stderr + res.stdout);
-    assert.match(res.stdout, /DONE_CLEAN acct-111/);
+    assert.match(res.stdout, /DONE_CLEAN acct-222/);
     assert.doesNotMatch(res.stderr, /hit limit -> switched/);
+  } finally {
+    server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("auto stays sticky on active healthy account instead of switching to lower-usage seat", async () => {
+  const { root, codexDir, env } = makeEnv();
+  const { server, url } = await startMockUsageServer({
+    "acct-111": {
+      plan_type: "enterprise",
+      rate_limit: { allowed: true, limit_reached: false, primary_window: { used_percent: 45 } },
+      credits: { has_credits: true, unlimited: false, overage_limit_reached: false },
+    },
+    "acct-222": {
+      plan_type: "enterprise",
+      rate_limit: { allowed: true, limit_reached: false, primary_window: { used_percent: 0 } },
+      credits: { has_credits: true, unlimited: false, overage_limit_reached: false },
+    },
+  });
+
+  try {
+    const fakeBin = path.join(root, "bin");
+    fs.mkdirSync(fakeBin);
+    const fakeCodex = path.join(fakeBin, "codex");
+    fs.writeFileSync(
+      fakeCodex,
+      `#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+const auth = JSON.parse(fs.readFileSync(path.join(process.env.CODEX_HOME, "auth.json"), "utf8"));
+console.log("RAN_ON", auth.tokens.account_id);
+`,
+    );
+    fs.chmodSync(fakeCodex, 0o755);
+
+    const live = path.join(codexDir, "auth.json");
+    fs.writeFileSync(live, makeAuthJson("a@biz.com", "acct-111", "rt-a"));
+    runCli(["save", "seat1"], env);
+    fs.writeFileSync(live, makeAuthJson("b@biz.com", "acct-222", "rt-b"));
+    runCli(["save", "seat2"], env);
+    runCli(["use", "seat1"], env);
+
+    const res = await runCliAsync(["auto", "--poll", "0"], {
+      ...env,
+      PATH: `${fakeBin}:${env.PATH}`,
+      CODEX_ACCT_USAGE_URL: url,
+    });
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    assert.match(res.stdout, /RAN_ON acct-111/);
+    assert.doesNotMatch(res.stderr, /Auto-selected 'seat2'/);
   } finally {
     server.close();
     fs.rmSync(root, { recursive: true, force: true });
