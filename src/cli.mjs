@@ -1,14 +1,18 @@
 import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
 import { notifyAllLimited, runAutoSession } from "./auto.mjs";
 import {
   addNewAccount,
   detectActiveProfile,
   findCodexBin,
   listProfileNames,
+  liveAuthPath,
   markCooldown,
+  parseAuthMeta,
   removeProfile,
   saveCurrent,
   switchTo,
+  syncThreadHistoryOwner,
   withStoreLock,
 } from "./store.mjs";
 import { runTui } from "./tui.mjs";
@@ -144,6 +148,10 @@ async function runExecWithFailover(execArgs) {
     }
 
     tried.add(active);
+    const live = liveAuthPath();
+    if (fs.existsSync(live)) {
+      syncThreadHistoryOwner(parseAuthMeta(live));
+    }
     const { code, tail } = await runCodexExecOnce(codexBin, currentArgs);
     if (code === 0) return 0;
 

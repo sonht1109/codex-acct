@@ -14,7 +14,8 @@ export function liveAuthPath() {
 }
 
 export function storeDir() {
-  const raw = process.env.CODEX_ACCT_STORE || path.join(os.homedir(), ".codex-accounts");
+  const raw =
+    process.env.CODEX_ACCT_STORE || path.join(os.homedir(), ".codex-accounts");
   return raw.startsWith("~") ? path.join(os.homedir(), raw.slice(1)) : raw;
 }
 
@@ -36,7 +37,9 @@ export function profileAuthPath(name) {
 
 export function validateName(name) {
   if (!name || !/^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$/.test(name)) {
-    throw new Error("Account name must use letters, digits, '.', '_', or '-' (max 64 chars).");
+    throw new Error(
+      "Account name must use letters, digits, '.', '_', or '-' (max 64 chars).",
+    );
   }
   return name;
 }
@@ -76,7 +79,9 @@ export async function withStoreLock(fn) {
       if (!err || err.code !== "EEXIST") throw err;
       const existing = readJsonSafe(lockPath);
       if (existing && isPidAlive(existing.pid)) {
-        throw new Error(`Another codex-acct process (pid ${existing.pid}) holds the lock.`);
+        throw new Error(
+          `Another codex-acct process (pid ${existing.pid}) holds the lock.`,
+        );
       }
       // Remove stale lock from a dead process.
       try {
@@ -104,7 +109,10 @@ export async function withStoreLock(fn) {
 export function atomicWriteBytes(destPath, data, mode = 0o600) {
   const dir = path.dirname(destPath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = path.join(dir, `.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  const tmpPath = path.join(
+    dir,
+    `.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+  );
   let fd;
   try {
     fd = fs.openSync(tmpPath, "wx", mode);
@@ -173,17 +181,21 @@ export function parseAuthMeta(filePath) {
       expired: false,
     };
   }
-  const tokens = data.tokens && typeof data.tokens === "object" ? data.tokens : {};
-  const accessToken = typeof tokens.access_token === "string" ? tokens.access_token : "";
+  const tokens =
+    data.tokens && typeof data.tokens === "object" ? data.tokens : {};
+  const accessToken =
+    typeof tokens.access_token === "string" ? tokens.access_token : "";
   const idToken = typeof tokens.id_token === "string" ? tokens.id_token : "";
-  let accountId = typeof tokens.account_id === "string" ? tokens.account_id : "";
+  let accountId =
+    typeof tokens.account_id === "string" ? tokens.account_id : "";
   const authMode =
     typeof data.auth_mode === "string"
       ? data.auth_mode
       : data.OPENAI_API_KEY
         ? "api_key"
         : "unknown";
-  const lastRefresh = typeof data.last_refresh === "string" ? data.last_refresh : "";
+  const lastRefresh =
+    typeof data.last_refresh === "string" ? data.last_refresh : "";
 
   const idClaims = decodeJwtPayload(idToken);
   const accessClaims = decodeJwtPayload(accessToken);
@@ -202,9 +214,14 @@ export function parseAuthMeta(filePath) {
     accountId = authNs.chatgpt_account_id;
   }
   const userId = String(authNs.chatgpt_user_id || authNs.user_id || "");
-  const planClaim = typeof authNs.chatgpt_plan_type === "string" ? authNs.chatgpt_plan_type : "";
-  const accessExp = typeof accessClaims.exp === "number" ? Math.floor(accessClaims.exp) : null;
-  const expired = accessExp !== null && accessExp <= Math.floor(Date.now() / 1000);
+  const planClaim =
+    typeof authNs.chatgpt_plan_type === "string"
+      ? authNs.chatgpt_plan_type
+      : "";
+  const accessExp =
+    typeof accessClaims.exp === "number" ? Math.floor(accessClaims.exp) : null;
+  const expired =
+    accessExp !== null && accessExp <= Math.floor(Date.now() / 1000);
 
   return {
     authMode,
@@ -224,7 +241,10 @@ export function listProfileNames() {
   if (!fs.existsSync(pdir)) return [];
   return fs
     .readdirSync(pdir, { withFileTypes: true })
-    .filter((d) => d.isDirectory() && fs.existsSync(path.join(pdir, d.name, "auth.json")))
+    .filter(
+      (d) =>
+        d.isDirectory() && fs.existsSync(path.join(pdir, d.name, "auth.json")),
+    )
     .map((d) => d.name)
     .sort();
 }
@@ -249,7 +269,11 @@ export function loadState() {
 }
 
 export function saveState(state) {
-  atomicWriteBytes(stateFile(), Buffer.from(JSON.stringify(state, null, 2), "utf8"), 0o600);
+  atomicWriteBytes(
+    stateFile(),
+    Buffer.from(JSON.stringify(state, null, 2), "utf8"),
+    0o600,
+  );
 }
 
 export function markCooldown(name, seconds = 1800) {
@@ -274,6 +298,25 @@ export function getCooldownSec(name, state = null) {
   return rem > 0 ? rem : 0;
 }
 
+export function sameAccountIdentity(a, b) {
+  if (!a || !b) return false;
+  const aEmail = a.email || "";
+  const bEmail = b.email || "";
+  const aAccount = a.accountId || "";
+  const bAccount = b.accountId || "";
+  const aUser = a.userId || "";
+  const bUser = b.userId || "";
+  // Different emails are different logins, even in one shared workspace account.
+  if (aEmail && bEmail && aEmail !== bEmail) return false;
+  if (aAccount && bAccount && aAccount !== bAccount) return false;
+  if (aUser && bUser && aUser !== bUser) return false;
+  return Boolean(
+    (aEmail && bEmail && aEmail === bEmail) ||
+    (aAccount && bAccount && aAccount === bAccount) ||
+    (aUser && bUser && aUser === bUser),
+  );
+}
+
 export function detectActiveProfile() {
   const live = liveAuthPath();
   const recorded = getRecordedActive();
@@ -284,11 +327,8 @@ export function detectActiveProfile() {
   const liveMeta = parseAuthMeta(live);
 
   if (recorded && names.includes(recorded)) {
-    const recMeta = parseAuthMeta(profileAuthPath(recorded));
     if (
-      liveMeta.accountId &&
-      liveMeta.accountId === recMeta.accountId &&
-      (!liveMeta.email || !recMeta.email || liveMeta.email === recMeta.email)
+      sameAccountIdentity(liveMeta, parseAuthMeta(profileAuthPath(recorded)))
     ) {
       return recorded;
     }
@@ -296,14 +336,12 @@ export function detectActiveProfile() {
 
   for (const name of names) {
     const pm = parseAuthMeta(profileAuthPath(name));
-    if (liveMeta.email && pm.email && liveMeta.email === pm.email) {
-      if (!liveMeta.accountId || liveMeta.accountId === pm.accountId) return name;
-    }
+    if (pm.email && liveMeta.email && pm.email === liveMeta.email) return name;
   }
 
   for (const name of names) {
     const pm = parseAuthMeta(profileAuthPath(name));
-    if (liveMeta.accountId && pm.accountId && liveMeta.accountId === pm.accountId) return name;
+    if (sameAccountIdentity(liveMeta, pm)) return name;
   }
 
   return recorded && names.includes(recorded) ? recorded : null;
@@ -330,7 +368,9 @@ export function daemonCmd(action) {
   if (process.env.CODEX_ACCT_SKIP_DAEMON === "1") return true;
   const codexBin = findCodexBin();
   if (!codexBin) return false;
-  const res = spawnSync(codexBin, ["app-server", "daemon", action], { stdio: "ignore" });
+  const res = spawnSync(codexBin, ["app-server", "daemon", action], {
+    stdio: "ignore",
+  });
   return res.status === 0;
 }
 
@@ -341,11 +381,7 @@ export function syncLiveBack(expectedActive) {
 
   const matchesProfile = (name) => {
     if (!name || !fs.existsSync(profileAuthPath(name))) return false;
-    const targetMeta = parseAuthMeta(profileAuthPath(name));
-    return (
-      (!targetMeta.email || !liveMeta.email || targetMeta.email === liveMeta.email) &&
-      (!targetMeta.accountId || !liveMeta.accountId || targetMeta.accountId === liveMeta.accountId)
-    );
+    return sameAccountIdentity(liveMeta, parseAuthMeta(profileAuthPath(name)));
   };
 
   const preferred = expectedActive || detectActiveProfile();
@@ -375,7 +411,9 @@ export function saveCurrent(name) {
   validateName(name);
   const live = liveAuthPath();
   if (!fs.existsSync(live)) {
-    throw new Error(`No active login found at ${live}. Run 'codex login' first.`);
+    throw new Error(
+      `No active login found at ${live}. Run 'codex login' first.`,
+    );
   }
   const pdir = path.join(profilesDir(), name);
   fs.mkdirSync(pdir, { recursive: true, mode: 0o700 });
@@ -387,9 +425,154 @@ export function saveCurrent(name) {
   return parseAuthMeta(dest);
 }
 
+const MAX_SESSION_META_LINE_BYTES = 4 * 1024 * 1024;
+
+function collectRolloutFiles(rootDir) {
+  const out = [];
+  if (!fs.existsSync(rootDir)) return out;
+  const stack = [rootDir];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(fullPath);
+      } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+        out.push(fullPath);
+      }
+    }
+  }
+  return out;
+}
+
+function readFirstLine(filePath) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const chunks = [];
+    let total = 0;
+    const buf = Buffer.allocUnsafe(65536);
+    while (total < MAX_SESSION_META_LINE_BYTES) {
+      const n = fs.readSync(fd, buf, 0, buf.length, total);
+      if (n <= 0) return null;
+      const nlOffset = buf.indexOf(0x0a, 0);
+      if (nlOffset >= 0 && nlOffset < n) {
+        chunks.push(Buffer.from(buf.subarray(0, nlOffset)));
+        total += nlOffset;
+        const lineBuf = Buffer.concat(chunks, total);
+        const trimCr =
+          lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d ? 1 : 0;
+        const byteLen = lineBuf.length - trimCr;
+        if (byteLen <= 0) return null;
+        return {
+          text: lineBuf.subarray(0, byteLen).toString("utf8"),
+          byteLen,
+        };
+      }
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+      total += n;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error.
+      }
+    }
+  }
+}
+
+function syncRolloutSessionMeta(filePath, targetMeta) {
+  const first = readFirstLine(filePath);
+  if (!first) return;
+
+  let obj;
+  try {
+    obj = JSON.parse(first.text);
+  } catch {
+    return;
+  }
+  if (
+    !obj ||
+    obj.type !== "session_meta" ||
+    !obj.payload ||
+    typeof obj.payload !== "object"
+  ) {
+    return;
+  }
+
+  const payload = obj.payload;
+  const hasAccountScoped =
+    "account_scoped" in payload && payload.account_scoped !== false;
+  const acctDiffers = Boolean(
+    targetMeta.accountId &&
+    "creator_account_id" in payload &&
+    payload.creator_account_id !== targetMeta.accountId,
+  );
+  const userDiffers = Boolean(
+    targetMeta.userId &&
+    "creator_user_id" in payload &&
+    payload.creator_user_id !== targetMeta.userId,
+  );
+  if (!hasAccountScoped && !acctDiffers && !userDiffers) return;
+
+  // Keep the first line at the exact same byte length so SQLite rollout offsets stay valid.
+  const buildCandidate = (updateCreators) => {
+    const nextPayload = { ...payload };
+    delete nextPayload.account_scoped;
+    if (updateCreators) {
+      if (targetMeta.accountId && "creator_account_id" in nextPayload) {
+        nextPayload.creator_account_id = targetMeta.accountId;
+      }
+      if (targetMeta.userId && "creator_user_id" in nextPayload) {
+        nextPayload.creator_user_id = targetMeta.userId;
+      }
+    }
+    return JSON.stringify({ ...obj, payload: nextPayload });
+  };
+
+  let chosen = buildCandidate(true);
+  let diff = first.byteLen - Buffer.byteLength(chosen, "utf8");
+  if (diff < 0 && hasAccountScoped) {
+    chosen = buildCandidate(false);
+    diff = first.byteLen - Buffer.byteLength(chosen, "utf8");
+  }
+  if (diff < 0) return;
+
+  const outBuf = Buffer.from(chosen + " ".repeat(diff), "utf8");
+  if (outBuf.length !== first.byteLen) return;
+
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r+");
+    fs.writeSync(fd, outBuf, 0, outBuf.length, 0);
+  } catch {
+    // Soft failure: skip locked or unwritable rollout files.
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error.
+      }
+    }
+  }
+}
+
 export function syncThreadHistoryOwner(targetMeta) {
   if (process.env.CODEX_ACCT_NO_SYNC_THREADS === "1") return;
-  if (!targetMeta.accountId && !targetMeta.userId) return;
+  if (!targetMeta || (!targetMeta.accountId && !targetMeta.userId)) return;
 
   const home = codexHome();
   if (!fs.existsSync(home)) return;
@@ -403,6 +586,7 @@ export function syncThreadHistoryOwner(targetMeta) {
     let db;
     try {
       db = new DatabaseSync(dbPath);
+      db.exec("PRAGMA busy_timeout = 1000;");
       const cols = new Set(
         db
           .prepare("PRAGMA table_info(threads)")
@@ -410,17 +594,25 @@ export function syncThreadHistoryOwner(targetMeta) {
           .map((row) => row.name),
       );
       const sets = [];
-      const params = [];
+      const wheres = [];
+      const setParams = [];
+      const whereParams = [];
       if (cols.has("creator_account_id") && targetMeta.accountId) {
         sets.push("creator_account_id = ?");
-        params.push(targetMeta.accountId);
+        setParams.push(targetMeta.accountId);
+        wheres.push("creator_account_id IS NOT ?");
+        whereParams.push(targetMeta.accountId);
       }
       if (cols.has("creator_user_id") && targetMeta.userId) {
         sets.push("creator_user_id = ?");
-        params.push(targetMeta.userId);
+        setParams.push(targetMeta.userId);
+        wheres.push("creator_user_id IS NOT ?");
+        whereParams.push(targetMeta.userId);
       }
       if (sets.length > 0) {
-        db.prepare(`UPDATE threads SET ${sets.join(", ")}`).run(...params);
+        db.prepare(
+          `UPDATE threads SET ${sets.join(", ")} WHERE ${wheres.join(" OR ")}`,
+        ).run(...setParams, ...whereParams);
       }
     } catch {
       // Soft failure: never block account switching if state DB schema differs.
@@ -432,6 +624,12 @@ export function syncThreadHistoryOwner(targetMeta) {
           // Ignore close error.
         }
       }
+    }
+  }
+
+  for (const dirName of ["sessions", "archived_sessions"]) {
+    for (const filePath of collectRolloutFiles(path.join(home, dirName))) {
+      syncRolloutSessionMeta(filePath, targetMeta);
     }
   }
 }
@@ -464,7 +662,9 @@ export function switchTo(targetName) {
 export function addNewAccount(name, extraLoginArgs = []) {
   validateName(name);
   if (fs.existsSync(profileAuthPath(name))) {
-    throw new Error(`Profile '${name}' already exists. Remove it first or pick another name.`);
+    throw new Error(
+      `Profile '${name}' already exists. Remove it first or pick another name.`,
+    );
   }
   const codexBin = findCodexBin();
   if (!codexBin) {
@@ -480,12 +680,17 @@ export function addNewAccount(name, extraLoginArgs = []) {
     if (fs.existsSync(live)) {
       const current = detectActiveProfile();
       syncLiveBack(current);
-      stashPath = path.join(storeDir(), `.stash-auth-${process.pid}-${Date.now()}`);
+      stashPath = path.join(
+        storeDir(),
+        `.stash-auth-${process.pid}-${Date.now()}`,
+      );
       atomicCopySecret(live, stashPath);
       fs.unlinkSync(live);
     }
 
-    const res = spawnSync(codexBin, ["login", ...extraLoginArgs], { stdio: "inherit" });
+    const res = spawnSync(codexBin, ["login", ...extraLoginArgs], {
+      stdio: "inherit",
+    });
     if (res.status !== 0 || !fs.existsSync(live)) {
       throw new Error("Login did not complete. Restored previous account.");
     }
@@ -495,9 +700,11 @@ export function addNewAccount(name, extraLoginArgs = []) {
     fs.chmodSync(pdir, 0o700);
     const dest = path.join(pdir, "auth.json");
     atomicCopySecret(live, dest);
+    const meta = parseAuthMeta(dest);
+    syncThreadHistoryOwner(meta);
     setRecordedActive(name);
     clearCooldown(name);
-    return parseAuthMeta(dest);
+    return meta;
   } catch (err) {
     if (stashPath && fs.existsSync(stashPath)) {
       atomicCopySecret(stashPath, live);

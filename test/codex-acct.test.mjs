@@ -11,12 +11,20 @@ import { pickBestAccount } from "../src/usage.mjs";
 const BIN = path.resolve(import.meta.dirname, "../bin/codex-acct.mjs");
 
 function makeJwt(payload) {
-  const hdr = Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url");
+  const hdr = Buffer.from(JSON.stringify({ alg: "RS256" })).toString(
+    "base64url",
+  );
   const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
   return `${hdr}.${body}.sig`;
 }
 
-function makeAuthJson(email, accountId, refreshToken, plan = "enterprise", userId = "") {
+function makeAuthJson(
+  email,
+  accountId,
+  refreshToken,
+  plan = "enterprise",
+  userId = "",
+) {
   const exp = Math.floor(Date.now() / 1000) + 3600;
   const uid = userId || `user-${accountId}`;
   const idToken = makeJwt({
@@ -80,9 +88,12 @@ test("save, switch, token sync-back, and secret file permissions", () => {
     assert.equal(runCli(["save", "seat2"], env).status, 0);
 
     // Simulate Codex rotating seat2's refresh token in place.
-    fs.writeFileSync(live, makeAuthJson("b@biz.com", "acct-222", "rt-b-v2-rotated"));
+    fs.writeFileSync(
+      live,
+      makeAuthJson("b@biz.com", "acct-222", "rt-b-v2-rotated"),
+    );
 
-    // Create a mock state_5.sqlite with seat2-owned thread to verify ownership sync on switch.
+    // Create a mock state_5.sqlite and rollout JSONL files with seat2-owned thread metadata.
     const dbPath = path.join(codexDir, "state_5.sqlite");
     const db = new DatabaseSync(dbPath);
     db.exec(
@@ -93,19 +104,109 @@ test("save, switch, token sync-back, and secret file permissions", () => {
     ).run("t-1", "acct-222", "user-acct-222");
     db.close();
 
+    const rolloutDir = path.join(codexDir, "sessions", "2026", "12", "21");
+    fs.mkdirSync(rolloutDir, { recursive: true });
+    const rolloutPath = path.join(rolloutDir, "rollout-t-1.jsonl");
+    const tailLine = JSON.stringify({
+      type: "event_msg",
+      payload: { type: "task_started" },
+    });
+    const origLine1 = JSON.stringify({
+      type: "session_meta",
+      payload: {
+        id: "t-1",
+        account_scoped: true,
+        creator_account_id: "acct-222",
+        creator_user_id: "user-acct-222",
+      },
+    });
+    fs.writeFileSync(rolloutPath, `${origLine1}\n${tailLine}\n`);
+    const origSize = fs.statSync(rolloutPath).size;
+    const origTailOffset = Buffer.byteLength(origLine1, "utf8") + 1;
+
+    const archivedDir = path.join(codexDir, "archived_sessions");
+    fs.mkdirSync(archivedDir, { recursive: true });
+    const archivedPath = path.join(archivedDir, "rollout-t-2.jsonl");
+    const archLine1 = JSON.stringify({
+      type: "session_meta",
+      payload: {
+        id: "t-2",
+        account_scoped: true,
+        creator_account_id: "acct-222",
+        creator_user_id: "user-acct-222",
+      },
+    });
+    fs.writeFileSync(archivedPath, `${archLine1}\n${tailLine}\n`);
+
     const sw = runCli(["use", "seat1"], env);
     assert.equal(sw.status, 0, sw.stderr);
 
     const checkDb = new DatabaseSync(dbPath);
     const row = checkDb
-      .prepare("SELECT creator_account_id, creator_user_id FROM threads WHERE id = 't-1'")
+      .prepare(
+        "SELECT creator_account_id, creator_user_id FROM threads WHERE id = 't-1'",
+      )
       .get();
     checkDb.close();
     assert.equal(row.creator_account_id, "acct-111");
     assert.equal(row.creator_user_id, "user-acct-111");
 
+    const updatedBuf = fs.readFileSync(rolloutPath);
+    assert.equal(updatedBuf.length, origSize);
+    assert.equal(
+      updatedBuf.subarray(origTailOffset).toString("utf8"),
+      `${tailLine}\n`,
+    );
+    const updatedMeta = JSON.parse(
+      updatedBuf.subarray(0, origTailOffset - 1).toString("utf8"),
+    );
+    assert.equal("account_scoped" in updatedMeta.payload, false);
+    assert.equal(updatedMeta.payload.creator_account_id, "acct-111");
+    assert.equal(updatedMeta.payload.creator_user_id, "user-acct-111");
+
+    const updatedArch = JSON.parse(
+      fs.readFileSync(archivedPath, "utf8").split("\n")[0],
+    );
+    assert.equal("account_scoped" in updatedArch.payload, false);
+    assert.equal(updatedArch.payload.creator_user_id, "user-acct-111");
+
+    // Verify fallback when a target userId is much longer than the original line budget.
+    const longPath = path.join(rolloutDir, "rollout-long.jsonl");
+    const longOrigLine1 = JSON.stringify({
+      type: "session_meta",
+      payload: {
+        id: "t-long",
+        account_scoped: true,
+        creator_account_id: "acct-1",
+        creator_user_id: "u1",
+      },
+    });
+    fs.writeFileSync(longPath, `${longOrigLine1}\n${tailLine}\n`);
+    const longOrigSize = fs.statSync(longPath).size;
+    fs.writeFileSync(
+      live,
+      makeAuthJson(
+        "long@biz.com",
+        "acct-long-id-1234567890",
+        "rt-long",
+        "enterprise",
+        "user-very-long-identifier-exceeding-account-scoped-budget-1234567890",
+      ),
+    );
+    assert.equal(runCli(["save", "seat3"], env).status, 0);
+    assert.equal(runCli(["use", "seat3"], env).status, 0);
+    const longBuf = fs.readFileSync(longPath);
+    assert.equal(longBuf.length, longOrigSize);
+    const longMeta = JSON.parse(longBuf.toString("utf8").split("\n")[0]);
+    assert.equal("account_scoped" in longMeta.payload, false);
+    assert.equal(runCli(["use", "seat1"], env).status, 0);
+    assert.equal(runCli(["rm", "seat3"], env).status, 0);
+
     const savedSeat2 = JSON.parse(
-      fs.readFileSync(path.join(storeDir, "profiles", "seat2", "auth.json"), "utf8"),
+      fs.readFileSync(
+        path.join(storeDir, "profiles", "seat2", "auth.json"),
+        "utf8",
+      ),
     );
     assert.equal(savedSeat2.tokens.refresh_token, "rt-b-v2-rotated");
 
@@ -150,13 +251,32 @@ fs.writeFileSync(path.join(process.env.CODEX_HOME, "auth.json"), process.env.NEW
     fs.writeFileSync(live, makeAuthJson("a@biz.com", "acct-111", "rt-a-orig"));
     assert.equal(runCli(["save", "seat1"], env).status, 0);
 
+    const rolloutDir = path.join(codexDir, "sessions", "2026", "12", "21");
+    fs.mkdirSync(rolloutDir, { recursive: true });
+    const rolloutPath = path.join(rolloutDir, "rollout-add.jsonl");
+    fs.writeFileSync(
+      rolloutPath,
+      `${JSON.stringify({
+        type: "session_meta",
+        payload: {
+          id: "t-add",
+          account_scoped: true,
+          creator_account_id: "acct-111",
+          creator_user_id: "user-acct-111",
+        },
+      })}\n{"type":"event_msg"}\n`,
+    );
+
     const failRes = runCli(["add", "seat2"], {
       ...env,
       PATH: `${fakeBin}:${env.PATH}`,
       FAIL_LOGIN: "1",
     });
     assert.notEqual(failRes.status, 0);
-    assert.equal(JSON.parse(fs.readFileSync(live, "utf8")).tokens.refresh_token, "rt-a-orig");
+    assert.equal(
+      JSON.parse(fs.readFileSync(live, "utf8")).tokens.refresh_token,
+      "rt-a-orig",
+    );
 
     const okRes = runCli(["add", "seat2"], {
       ...env,
@@ -165,8 +285,18 @@ fs.writeFileSync(path.join(process.env.CODEX_HOME, "auth.json"), process.env.NEW
       NEW_AUTH: makeAuthJson("b@biz.com", "acct-222", "rt-b-new"),
     });
     assert.equal(okRes.status, 0, okRes.stderr);
-    assert.equal(JSON.parse(fs.readFileSync(live, "utf8")).tokens.refresh_token, "rt-b-new");
-    assert.ok(fs.existsSync(path.join(storeDir, "profiles", "seat2", "auth.json")));
+    assert.equal(
+      JSON.parse(fs.readFileSync(live, "utf8")).tokens.refresh_token,
+      "rt-b-new",
+    );
+    assert.ok(
+      fs.existsSync(path.join(storeDir, "profiles", "seat2", "auth.json")),
+    );
+    const syncedAdd = JSON.parse(
+      fs.readFileSync(rolloutPath, "utf8").split("\n")[0],
+    );
+    assert.equal("account_scoped" in syncedAdd.payload, false);
+    assert.equal(syncedAdd.payload.creator_user_id, "user-acct-222");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -186,18 +316,31 @@ test("scoring picks healthiest account and status json hides tokens", () => {
         name: "seat2",
         active: false,
         cooldownSec: 0,
-        usage: { ok: true, allowed: true, limitReached: false, primary: { usedPercent: 82 } },
+        usage: {
+          ok: true,
+          allowed: true,
+          limitReached: false,
+          primary: { usedPercent: 82 },
+        },
       },
       {
         name: "seat3",
         active: false,
         cooldownSec: 0,
-        usage: { ok: true, allowed: true, limitReached: false, primary: { usedPercent: 14 } },
+        usage: {
+          ok: true,
+          allowed: true,
+          limitReached: false,
+          primary: { usedPercent: 14 },
+        },
       },
     ]);
     assert.equal(best.name, "seat3");
 
-    fs.writeFileSync(path.join(codexDir, "auth.json"), makeAuthJson("a@biz.com", "acct-111", "rt-secret"));
+    fs.writeFileSync(
+      path.join(codexDir, "auth.json"),
+      makeAuthJson("a@biz.com", "acct-111", "rt-secret"),
+    );
     runCli(["save", "seat1"], env);
 
     const st = runCli(["status", "--offline", "--json"], env);
@@ -240,7 +383,10 @@ console.log("SUCCESS", acct, process.argv.slice(2).join(" "));
     runCli(["save", "seat2"], env);
     runCli(["use", "seat1"], env);
 
-    const res = runCli(["exec", "hello"], { ...env, PATH: `${fakeBin}:${env.PATH}` });
+    const res = runCli(["exec", "hello"], {
+      ...env,
+      PATH: `${fakeBin}:${env.PATH}`,
+    });
     assert.equal(res.status, 0, res.stderr + res.stdout);
     assert.match(res.stdout, /SUCCESS acct-222 exec resume --last/);
   } finally {
@@ -252,10 +398,22 @@ function startMockUsageServer(usageByAccount) {
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
       const acctId = req.headers["chatgpt-account-id"] || "";
-      const payload = usageByAccount[acctId] || {
+      const selected =
+        typeof usageByAccount === "function"
+          ? usageByAccount(req)
+          : usageByAccount[acctId];
+      const payload = selected || {
         plan_type: "enterprise",
-        rate_limit: { allowed: true, limit_reached: false, primary_window: { used_percent: 10 } },
-        credits: { has_credits: true, unlimited: false, overage_limit_reached: false },
+        rate_limit: {
+          allowed: true,
+          limit_reached: false,
+          primary_window: { used_percent: 10 },
+        },
+        credits: {
+          has_credits: true,
+          unlimited: false,
+          overage_limit_reached: false,
+        },
       };
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(payload));
@@ -277,9 +435,16 @@ test("auto interactive session fails over mid-session when usage API confirms li
         rate_limit: {
           allowed: !seat1Limited,
           limit_reached: seat1Limited,
-          primary_window: { used_percent: seat1Limited ? 100 : 10, reset_after_seconds: 900 },
+          primary_window: {
+            used_percent: seat1Limited ? 100 : 10,
+            reset_after_seconds: 900,
+          },
         },
-        credits: { has_credits: true, unlimited: false, overage_limit_reached: false },
+        credits: {
+          has_credits: true,
+          unlimited: false,
+          overage_limit_reached: false,
+        },
       };
     },
     "acct-222": {
@@ -289,7 +454,11 @@ test("auto interactive session fails over mid-session when usage API confirms li
         limit_reached: false,
         primary_window: { used_percent: 25, reset_after_seconds: 3600 },
       },
-      credits: { has_credits: true, unlimited: false, overage_limit_reached: false },
+      credits: {
+        has_credits: true,
+        unlimited: false,
+        overage_limit_reached: false,
+      },
     },
   };
 
@@ -341,10 +510,234 @@ if (acct === "acct-111") {
       FLAG_FILE: flagFile,
     });
     assert.equal(res.status, 0, res.stderr + res.stdout);
-    assert.match(res.stdout, /RESUMED_OK acct-222 resume --last Continue from where you stopped\./);
+    assert.match(
+      res.stdout,
+      /RESUMED_OK acct-222 resume --last Continue from where you stopped\./,
+    );
     assert.match(res.stderr, /'seat1' hit limit -> switched to 'seat2'/);
   } finally {
     clearInterval(flipTimer);
+    server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("auto stops cleanly when the last usable seat hits its limit mid-session", async () => {
+  const { root, codexDir, env } = makeEnv();
+  let seat1Limited = false;
+  const usageByAccount = {
+    get "acct-111"() {
+      return {
+        plan_type: "enterprise",
+        rate_limit: {
+          allowed: !seat1Limited,
+          limit_reached: seat1Limited,
+          primary_window: {
+            used_percent: seat1Limited ? 100 : 10,
+            reset_after_seconds: 900,
+          },
+        },
+        credits: {
+          has_credits: true,
+          unlimited: false,
+          overage_limit_reached: false,
+        },
+      };
+    },
+    "acct-222": {
+      plan_type: "enterprise",
+      rate_limit: {
+        allowed: false,
+        limit_reached: true,
+        primary_window: { used_percent: 100, reset_after_seconds: 3600 },
+      },
+      credits: {
+        has_credits: true,
+        unlimited: false,
+        overage_limit_reached: false,
+      },
+    },
+  };
+  const { server, url } = await startMockUsageServer(usageByAccount);
+  const flagFile = path.join(root, "seat1_hit");
+  const flipTimer = setInterval(() => {
+    if (fs.existsSync(flagFile)) seat1Limited = true;
+  }, 50);
+
+  try {
+    const fakeBin = path.join(root, "bin");
+    fs.mkdirSync(fakeBin);
+    const fakeCodex = path.join(fakeBin, "codex");
+    fs.writeFileSync(
+      fakeCodex,
+      `#!/usr/bin/env node
+import fs from "node:fs";
+fs.writeFileSync(process.env.FLAG_FILE, "1");
+setTimeout(() => console.log("You've hit your usage limit. Try again later."), 150);
+setTimeout(() => process.exit(0), 10000);
+`,
+    );
+    fs.chmodSync(fakeCodex, 0o755);
+
+    const live = path.join(codexDir, "auth.json");
+    fs.writeFileSync(live, makeAuthJson("a@biz.com", "acct-111", "rt-a"));
+    runCli(["save", "seat1"], env);
+    fs.writeFileSync(live, makeAuthJson("b@biz.com", "acct-222", "rt-b"));
+    runCli(["save", "seat2"], env);
+    runCli(["use", "seat1"], env);
+
+    const res = await runCliAsync(["auto", "--poll", "1"], {
+      ...env,
+      PATH: `${fakeBin}:${env.PATH}`,
+      CODEX_ACCT_USAGE_URL: url,
+      CODEX_ACCT_FORCE_PTY: "1",
+      CODEX_ACCT_NO_NOTIFY: "1",
+      FLAG_FILE: flagFile,
+    });
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    assert.doesNotMatch(res.stderr, /Error:/);
+    assert.match(
+      res.stderr,
+      /'seat1' hit its limit and no healthy fallback account is available/,
+    );
+    assert.match(res.stderr, /Earliest reset: 'seat1' in ~/);
+  } finally {
+    clearInterval(flipTimer);
+    server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("auto verifies limits for its own seat when live login switches mid-session", async () => {
+  const { root, codexDir, env } = makeEnv();
+  const flagFile = path.join(root, "seat2_running");
+  let seat1Limited = false;
+  let switched = false;
+
+  const emailFromRequest = (req) => {
+    const token = String(req.headers.authorization || "").replace(
+      /^Bearer\s+/i,
+      "",
+    );
+    try {
+      return (
+        JSON.parse(
+          Buffer.from(token.split(".")[1], "base64url").toString("utf8"),
+        ).email || ""
+      );
+    } catch {
+      return "";
+    }
+  };
+
+  const { server, url } = await startMockUsageServer((req) => {
+    if (emailFromRequest(req) === "a@biz.com") {
+      return {
+        plan_type: "team",
+        rate_limit: {
+          allowed: !seat1Limited,
+          limit_reached: seat1Limited,
+          primary_window: {
+            used_percent: seat1Limited ? 100 : 10,
+            reset_after_seconds: 5400,
+          },
+        },
+        credits: {
+          has_credits: true,
+          unlimited: false,
+          overage_limit_reached: false,
+        },
+      };
+    }
+    return {
+      plan_type: "team",
+      rate_limit: {
+        allowed: true,
+        limit_reached: false,
+        primary_window: { used_percent: 8, reset_after_seconds: 16000 },
+      },
+      credits: {
+        has_credits: true,
+        unlimited: false,
+        overage_limit_reached: false,
+      },
+    };
+  });
+
+  // Simulate another terminal switching to seat1 once the auto session runs on seat2.
+  const switchTimer = setInterval(() => {
+    if (switched || !fs.existsSync(flagFile)) return;
+    switched = true;
+    seat1Limited = true;
+    runCli(["use", "seat1"], env);
+  }, 50);
+
+  try {
+    const fakeBin = path.join(root, "bin");
+    fs.mkdirSync(fakeBin);
+    const fakeCodex = path.join(fakeBin, "codex");
+    fs.writeFileSync(
+      fakeCodex,
+      `#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+const auth = JSON.parse(fs.readFileSync(path.join(process.env.CODEX_HOME, "auth.json"), "utf8"));
+if (auth.tokens.refresh_token === "rt-b") {
+  fs.writeFileSync(process.env.SWITCH_FLAG_FILE, "1");
+  setTimeout(() => console.log("You've hit your usage limit. Try again later."), 600);
+  setTimeout(() => {
+    console.log("DONE_SEAT2");
+    process.exit(0);
+  }, 2500);
+} else {
+  console.log("WRONG_SEAT", auth.tokens.refresh_token);
+  process.exit(1);
+}
+`,
+    );
+    fs.chmodSync(fakeCodex, 0o755);
+
+    // Two logins of one workspace share account_id but are different profiles.
+    const live = path.join(codexDir, "auth.json");
+    fs.writeFileSync(
+      live,
+      makeAuthJson("a@biz.com", "acct-shared", "rt-a", "team", "user-a"),
+    );
+    runCli(["save", "seat1"], env);
+    fs.writeFileSync(
+      live,
+      makeAuthJson("b@biz.com", "acct-shared", "rt-b", "team", "user-b"),
+    );
+    runCli(["save", "seat2"], env);
+
+    const res = await runCliAsync(["auto", "--poll", "1"], {
+      ...env,
+      PATH: `${fakeBin}:${env.PATH}`,
+      CODEX_ACCT_USAGE_URL: url,
+      CODEX_ACCT_FORCE_PTY: "1",
+      SWITCH_FLAG_FILE: flagFile,
+    });
+    assert.equal(
+      fs.readFileSync(live, "utf8").includes('"refresh_token":"rt-a"'),
+      true,
+      "external switch to seat1 must stay in place",
+    );
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    assert.match(res.stdout, /DONE_SEAT2/);
+    assert.doesNotMatch(res.stderr, /'seat2' hit its limit/);
+    assert.doesNotMatch(res.stderr, /STOPPED:/);
+    const statePath = path.join(env.CODEX_ACCT_STORE, "state.json");
+    if (fs.existsSync(statePath)) {
+      const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+      assert.equal("seat2" in (state.cooldowns || {}), false);
+    }
+    const status = JSON.parse(
+      runCli(["status", "--offline", "--json"], env).stdout,
+    );
+    assert.equal(status.find((s) => s.name === "seat1").active, true);
+    assert.equal(status.find((s) => s.name === "seat2").active, false);
+  } finally {
+    clearInterval(switchTimer);
     server.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -355,13 +748,29 @@ test("auto session ignores false-positive 'rate limit' text when account is heal
   const { server, url } = await startMockUsageServer({
     "acct-111": {
       plan_type: "enterprise",
-      rate_limit: { allowed: true, limit_reached: false, primary_window: { used_percent: 15 } },
-      credits: { has_credits: true, unlimited: false, overage_limit_reached: false },
+      rate_limit: {
+        allowed: true,
+        limit_reached: false,
+        primary_window: { used_percent: 15 },
+      },
+      credits: {
+        has_credits: true,
+        unlimited: false,
+        overage_limit_reached: false,
+      },
     },
     "acct-222": {
       plan_type: "enterprise",
-      rate_limit: { allowed: true, limit_reached: false, primary_window: { used_percent: 50 } },
-      credits: { has_credits: true, unlimited: false, overage_limit_reached: false },
+      rate_limit: {
+        allowed: true,
+        limit_reached: false,
+        primary_window: { used_percent: 50 },
+      },
+      credits: {
+        has_credits: true,
+        unlimited: false,
+        overage_limit_reached: false,
+      },
     },
   });
 
@@ -410,13 +819,29 @@ test("auto stays sticky on active healthy account instead of switching to lower-
   const { server, url } = await startMockUsageServer({
     "acct-111": {
       plan_type: "enterprise",
-      rate_limit: { allowed: true, limit_reached: false, primary_window: { used_percent: 45 } },
-      credits: { has_credits: true, unlimited: false, overage_limit_reached: false },
+      rate_limit: {
+        allowed: true,
+        limit_reached: false,
+        primary_window: { used_percent: 45 },
+      },
+      credits: {
+        has_credits: true,
+        unlimited: false,
+        overage_limit_reached: false,
+      },
     },
     "acct-222": {
       plan_type: "enterprise",
-      rate_limit: { allowed: true, limit_reached: false, primary_window: { used_percent: 0 } },
-      credits: { has_credits: true, unlimited: false, overage_limit_reached: false },
+      rate_limit: {
+        allowed: true,
+        limit_reached: false,
+        primary_window: { used_percent: 0 },
+      },
+      credits: {
+        has_credits: true,
+        unlimited: false,
+        overage_limit_reached: false,
+      },
     },
   });
 
@@ -442,21 +867,46 @@ console.log("RAN_ON", auth.tokens.account_id);
     runCli(["save", "seat2"], env);
     runCli(["use", "seat1"], env);
 
-    const res = await runCliAsync(["auto", "--poll", "0"], {
-      ...env,
-      PATH: `${fakeBin}:${env.PATH}`,
-      CODEX_ACCT_USAGE_URL: url,
-    });
+    // Add an unsynced seat2 rollout file after switching to verify sticky auto syncs before launch.
+    const rolloutDir = path.join(codexDir, "sessions", "2026", "12", "21");
+    fs.mkdirSync(rolloutDir, { recursive: true });
+    const rolloutPath = path.join(rolloutDir, "rollout-sticky.jsonl");
+    fs.writeFileSync(
+      rolloutPath,
+      `${JSON.stringify({
+        type: "session_meta",
+        payload: {
+          id: "t-sticky",
+          account_scoped: true,
+          creator_account_id: "acct-222",
+          creator_user_id: "user-acct-222",
+        },
+      })}\n{"type":"event_msg"}\n`,
+    );
+
+    const res = await runCliAsync(
+      ["auto", "--poll", "0", "--", "resume", "--all"],
+      {
+        ...env,
+        PATH: `${fakeBin}:${env.PATH}`,
+        CODEX_ACCT_USAGE_URL: url,
+      },
+    );
     assert.equal(res.status, 0, res.stderr + res.stdout);
     assert.match(res.stdout, /RAN_ON acct-111/);
     assert.doesNotMatch(res.stderr, /Auto-selected 'seat2'/);
+    const syncedSticky = JSON.parse(
+      fs.readFileSync(rolloutPath, "utf8").split("\n")[0],
+    );
+    assert.equal("account_scoped" in syncedSticky.payload, false);
+    assert.equal(syncedSticky.payload.creator_user_id, "user-acct-111");
   } finally {
     server.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("auto stops immediately and notifies earliest reset when all accounts are limited", async () => {
+test("auto stops cleanly and notifies earliest reset when all accounts are limited", async () => {
   const { root, codexDir, env } = makeEnv();
   const { server, url } = await startMockUsageServer({
     "acct-111": {
@@ -466,7 +916,11 @@ test("auto stops immediately and notifies earliest reset when all accounts are l
         limit_reached: true,
         primary_window: { used_percent: 100, reset_after_seconds: 5400 },
       },
-      credits: { has_credits: true, unlimited: false, overage_limit_reached: false },
+      credits: {
+        has_credits: true,
+        unlimited: false,
+        overage_limit_reached: false,
+      },
     },
     "acct-222": {
       plan_type: "enterprise",
@@ -475,7 +929,11 @@ test("auto stops immediately and notifies earliest reset when all accounts are l
         limit_reached: true,
         primary_window: { used_percent: 100, reset_after_seconds: 1200 },
       },
-      credits: { has_credits: true, unlimited: false, overage_limit_reached: false },
+      credits: {
+        has_credits: true,
+        unlimited: false,
+        overage_limit_reached: false,
+      },
     },
   });
 
@@ -483,7 +941,10 @@ test("auto stops immediately and notifies earliest reset when all accounts are l
     const fakeBin = path.join(root, "bin");
     fs.mkdirSync(fakeBin);
     const fakeCodex = path.join(fakeBin, "codex");
-    fs.writeFileSync(fakeCodex, "#!/usr/bin/env node\nconsole.log('SHOULD_NOT_RUN');\n");
+    fs.writeFileSync(
+      fakeCodex,
+      "#!/usr/bin/env node\nconsole.log('SHOULD_NOT_RUN');\n",
+    );
     fs.chmodSync(fakeCodex, 0o755);
 
     const live = path.join(codexDir, "auth.json");
@@ -498,8 +959,9 @@ test("auto stops immediately and notifies earliest reset when all accounts are l
       CODEX_ACCT_USAGE_URL: url,
       CODEX_ACCT_NO_NOTIFY: "1",
     });
-    assert.equal(res.status, 1);
+    assert.equal(res.status, 0, res.stderr + res.stdout);
     assert.doesNotMatch(res.stdout, /SHOULD_NOT_RUN/);
+    assert.doesNotMatch(res.stderr, /Error:/);
     assert.match(res.stderr, /STOPPED:/);
     assert.match(res.stderr, /Earliest reset: 'seat2' in ~20m/);
   } finally {

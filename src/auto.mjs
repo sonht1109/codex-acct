@@ -8,7 +8,10 @@ import {
   liveAuthPath,
   markCooldown,
   parseAuthMeta,
+  profileAuthPath,
+  sameAccountIdentity,
   switchTo,
+  syncThreadHistoryOwner,
   withStoreLock,
 } from "./store.mjs";
 import {
@@ -32,7 +35,8 @@ const STRICT_BANNER_RE =
   /you'?ve hit your usage limit|usage limit reached|overage limit reached|credits? exhausted/i;
 
 const ENCRYPTED_CONTENT_RE = /invalid_encrypted_content/i;
-const ANSI_ESCAPE_RE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+const ANSI_ESCAPE_RE =
+  /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
 
 export function stripAnsi(text) {
   return text.replace(ANSI_ESCAPE_RE, "");
@@ -69,10 +73,30 @@ function readNewLogChunk(logPath, offset) {
   }
 }
 
-async function verifyActiveLimited(recentCleanText) {
+// Pick the freshest credentials of the account this attempt was launched with.
+function resolveAttemptMeta(attempt) {
   const live = liveAuthPath();
+  const sources = [attempt.meta];
+  if (attempt.name && fs.existsSync(profileAuthPath(attempt.name))) {
+    sources.push(parseAuthMeta(profileAuthPath(attempt.name)));
+  }
   if (fs.existsSync(live)) {
-    const usage = await fetchUsage(parseAuthMeta(live));
+    sources.push(parseAuthMeta(live));
+  }
+  let best = attempt.meta;
+  for (const candidate of sources) {
+    if (!sameAccountIdentity(candidate, attempt.meta)) continue;
+    if ((candidate.accessExp ?? 0) > (best.accessExp ?? 0)) {
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+async function verifyActiveLimited(attempt, recentCleanText) {
+  const meta = resolveAttemptMeta(attempt);
+  if (meta.accessToken) {
+    const usage = await fetchUsage(meta);
     if (usage.ok) {
       return {
         limited: isUsageLimited(usage),
@@ -116,7 +140,11 @@ function stopChildGracefully(child) {
   });
 }
 
-function spawnInteractiveAttempt(codexBin, codexArgs, { pollIntervalMs, usePtyWrapper }) {
+function spawnInteractiveAttempt(
+  codexBin,
+  codexArgs,
+  { pollIntervalMs, usePtyWrapper, attempt },
+) {
   const scriptBin = usePtyWrapper ? findScriptBin() : null;
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-acct-run-"));
   fs.chmodSync(tmpDir, 0o700);
@@ -144,7 +172,7 @@ function spawnInteractiveAttempt(codexBin, codexArgs, { pollIntervalMs, usePtyWr
     if (verifying || limitTriggered || closed) return;
     verifying = true;
     try {
-      const verdict = await verifyActiveLimited(sourceText);
+      const verdict = await verifyActiveLimited(attempt, sourceText);
       if (verdict.limited && !closed) {
         limitTriggered = verdict;
         await stopChildGracefully(child);
@@ -193,8 +221,11 @@ function spawnInteractiveAttempt(codexBin, codexArgs, { pollIntervalMs, usePtyWr
       }
 
       // Catch limits that occurred right before Codex exited.
-      if (!limitTriggered && ((code ?? 0) !== 0 || TRIGGER_LIMIT_RE.test(recentText))) {
-        const verdict = await verifyActiveLimited(recentText);
+      if (
+        !limitTriggered &&
+        ((code ?? 0) !== 0 || TRIGGER_LIMIT_RE.test(recentText))
+      ) {
+        const verdict = await verifyActiveLimited(attempt, recentText);
         if (verdict.limited) {
           limitTriggered = verdict;
         }
@@ -215,14 +246,19 @@ function spawnInteractiveAttempt(codexBin, codexArgs, { pollIntervalMs, usePtyWr
   });
 }
 
-export function notifyAllLimited(snaps, reason = "All saved Codex accounts have hit their limit.") {
+export function notifyAllLimited(
+  snaps,
+  reason = "All saved Codex accounts have hit their limit.",
+) {
   const earliest = earliestResetInfo(snaps);
   const lines = [
     `\n[codex-acct] STOPPED: ${reason}`,
     ...snaps.map((s) => `  - ${s.name}: ${formatStatusCell(s)}`),
   ];
   if (earliest) {
-    lines.push(`  Earliest reset: '${earliest.name}' in ~${formatDuration(earliest.seconds)}`);
+    lines.push(
+      `  Earliest reset: '${earliest.name}' in ~${formatDuration(earliest.seconds)}`,
+    );
   }
   const msg = lines.join("\n");
   if (process.stderr.isTTY) {
@@ -269,20 +305,31 @@ export async function runAutoSession({
       }
       if (scoreAccount(best)[0] >= 4 && !forceStart) {
         notifyAllLimited(snaps);
-        return 1;
+        return 0;
       }
       if (!best.active) {
         const meta = await withStoreLock(() => switchTo(best.name));
-        console.error(`[codex-acct] Auto-selected '${best.name}' (${whoLabel(meta)}).`);
+        console.error(
+          `[codex-acct] Auto-selected '${best.name}' (${whoLabel(meta)}).`,
+        );
       }
     }
   }
 
+  const live = liveAuthPath();
+  if (fs.existsSync(live)) {
+    syncThreadHistoryOwner(parseAuthMeta(live));
+  }
+
   const tried = new Set();
-  let currentArgs = resumeOnStart ? ["resume", "--last", ...initialArgs] : [...initialArgs];
+  let currentArgs = resumeOnStart
+    ? ["resume", "--last", ...initialArgs]
+    : [...initialArgs];
   let forkRetried = false;
   const pollIntervalMs = Math.max(0, Math.floor(pollIntervalSec * 1000));
-  const usePtyWrapper = Boolean(process.stdin.isTTY && process.stdout.isTTY) || process.env.CODEX_ACCT_FORCE_PTY === "1";
+  const usePtyWrapper =
+    Boolean(process.stdin.isTTY && process.stdout.isTTY) ||
+    process.env.CODEX_ACCT_FORCE_PTY === "1";
 
   while (true) {
     let active = detectActiveProfile();
@@ -290,16 +337,24 @@ export async function runAutoSession({
       const freshSnaps = await collectSnapshots({ fetchRemote: true });
       const nxt = pickBestAccount(freshSnaps, tried);
       if (!nxt) {
-        console.error("[codex-acct] No available account left.");
-        return 1;
+        notifyAllLimited(freshSnaps, "No available account left.");
+        return 0;
       }
       await withStoreLock(() => switchTo(nxt.name));
       active = nxt.name;
     }
 
+    const liveAuth = liveAuthPath();
+    const attempt = {
+      name: active,
+      meta: parseAuthMeta(
+        fs.existsSync(liveAuth) ? liveAuth : profileAuthPath(active),
+      ),
+    };
     const res = await spawnInteractiveAttempt(codexBin, currentArgs, {
       pollIntervalMs,
       usePtyWrapper,
+      attempt,
     });
 
     if (res.encryptedContentHit && !forkRetried) {
@@ -315,22 +370,24 @@ export async function runAutoSession({
       return res.code;
     }
 
-    tried.add(active);
-    await withStoreLock(() => markCooldown(active, res.limitTriggered.resetSec || 1800));
+    tried.add(attempt.name);
+    await withStoreLock(() =>
+      markCooldown(attempt.name, res.limitTriggered.resetSec || 1800),
+    );
 
     const freshSnaps = await collectSnapshots({ fetchRemote: true });
     const nxt = pickBestAccount(freshSnaps, tried);
     if (!nxt || scoreAccount(nxt)[0] >= 4) {
       notifyAllLimited(
         freshSnaps,
-        `'${active}' hit its limit and no healthy fallback account is available.`,
+        `'${attempt.name}' hit its limit and no healthy fallback account is available.`,
       );
-      return res.code || 1;
+      return 0;
     }
 
     const meta = await withStoreLock(() => switchTo(nxt.name));
     console.error(
-      `\n[codex-acct] '${active}' hit limit -> switched to '${nxt.name}' (${whoLabel(meta)}). Resuming session...\n`,
+      `\n[codex-acct] '${attempt.name}' hit limit -> switched to '${nxt.name}' (${whoLabel(meta)}). Resuming session...\n`,
     );
     forkRetried = false;
     currentArgs = continuePrompt
