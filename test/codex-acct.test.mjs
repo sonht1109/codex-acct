@@ -18,7 +18,12 @@ import { createMonitor } from "../src/monitor.mjs";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { pickBestAccount, USAGE_URL } from "../src/usage.mjs";
+import {
+  fetchUsage,
+  isUsageLimited,
+  pickBestAccount,
+  USAGE_URL,
+} from "../src/usage.mjs";
 
 const THREAD = "01920cb1-45c8-781a-8562-2cef5593a5f0";
 const OTHER = "01920cb1-45c8-781a-8562-2cef5593a5ff";
@@ -311,6 +316,103 @@ function wrapperFixture(t, executable) {
   assert.equal(runCli(["save", "private-profile"], env).status, 0);
   return { ...fixture, bin };
 }
+
+test("auto and run resume by UUID or latest and preserve Codex arguments", (t) => {
+  const { env } = wrapperFixture(t, '#!/bin/sh\nprintf "%s\\n" "$@"\n');
+  for (const [args, expected] of [
+    [
+      ["auto", "--resume", "--poll", "0"],
+      ["resume", "--last"],
+    ],
+    [
+      ["auto", "--resume", THREAD.toUpperCase(), "--", "-m", "test", "go on"],
+      ["resume", THREAD, "-m", "test", "go on"],
+    ],
+    [
+      ["run", `--resume=${THREAD}`],
+      ["resume", THREAD],
+    ],
+    [
+      ["auto", "--resume", "--", "go on"],
+      ["resume", "--last", "go on"],
+    ],
+    [["auto", "--", "resume"], ["resume"]],
+    [
+      ["auto", "--", "resume", THREAD],
+      ["resume", THREAD],
+    ],
+  ]) {
+    const res = runCli(args, env);
+    assert.equal(res.status, 0, res.stderr);
+    assert.deepEqual(res.stdout.trim().split("\n"), [
+      "--no-daemon",
+      ...expected,
+    ]);
+    if (expected.includes(THREAD))
+      assert.doesNotMatch(res.stderr, /SessionStart/);
+  }
+});
+
+test("next validates the resume target before switching profiles", (t) => {
+  const { env, codexDir } = wrapperFixture(t, '#!/bin/sh\necho "ARGS $*"\n');
+  const live = path.join(codexDir, "auth.json");
+  const original = makeAuthJson("other@biz.com", "other-team", "other-login");
+  fs.writeFileSync(live, original);
+  assert.equal(runCli(["save", "other"], env).status, 0);
+  for (const args of [
+    ["next", "--offline", "--resume", "bad-id"],
+    ["next", "--offline", "--resume", THREAD, "--fork"],
+    ["auto", "--resume="],
+    ["run", "--resume", "bad-id"],
+    ["auto", "--resume", THREAD, "--resume", OTHER],
+  ]) {
+    const res = runCli(args, env);
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /--resume/);
+    assert.doesNotMatch(res.stdout, /ARGS/);
+    assert.equal(fs.readFileSync(live, "utf8"), original);
+  }
+  for (const [args, target] of [
+    [["--resume", THREAD, "--offline"], THREAD],
+    [["--resume", "--offline"], "--last"],
+  ]) {
+    const res = runCli(["next", ...args], env);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stdout.trim().split("\n").at(-1), `ARGS resume ${target}`);
+  }
+});
+
+test("TUI offers history, latest chat and fresh launch on the selected profile", (t) => {
+  const { env } = wrapperFixture(t, "#!/bin/sh\nexit 0\n");
+  const tui = new URL("../src/tui.mjs", import.meta.url);
+  const program = `
+    import { runTui } from "${tui}";
+    const launch = await runTui({ fetchRemote: false });
+    console.error(JSON.stringify(launch));
+  `;
+  for (const [input, initialArgs] of [
+    ["h", ["resume"]],
+    ["R", ["resume", "--last"]],
+    ["c", []],
+  ]) {
+    const res = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", program],
+      {
+        env,
+        input,
+        encoding: "utf8",
+        timeout: 3000,
+      },
+    );
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /\[h\] History/);
+    assert.deepEqual(JSON.parse(res.stderr), {
+      selectedProfile: "private-profile",
+      initialArgs,
+    });
+  }
+});
 
 function assertCleanExit({ root, codexDir, storeDir }) {
   for (const dir of [".codex-acct-locks", ".codex-acct-monitor"]) {
@@ -700,8 +802,147 @@ test("exec ignores quoted IDs, partial headers and unrelated events", () => {
   );
 });
 
+test("usage requires quota data and accepts partial limit responses", async (t) => {
+  let body;
+  t.mock.method(globalThis, "fetch", async () => Response.json(body));
+  const read = () => fetchUsage({ accessToken: "fake" });
+  for (body of [
+    {},
+    [],
+    { plan_type: "team" },
+    { rate_limit: {} },
+    { rate_limit: { allowed: "true", primary_window: { used_percent: -1 } } },
+    { credits: { unlimited: false, overage_limit_reached: false } },
+  ]) {
+    const result = await read();
+    assert.equal(result.ok, false);
+    assert.match(result.error, /Quota unknown/);
+  }
+  body = { rate_limit: { primary_window: { used_percent: 0 } } };
+  assert.equal((await read()).primary.usedPercent, 0);
+  for (body of [
+    { rate_limit: { limit_reached: true } },
+    { rate_limit: { secondary_window: { used_percent: 100 } } },
+    { rate_limit_reached_type: { type: "workspace_member_credits_depleted" } },
+    { credits: { overage_limit_reached: true } },
+  ]) {
+    assert.equal(isUsageLimited(await read()), true);
+  }
+});
+
+function twoProfileFixture(t, executable) {
+  const fixture = wrapperFixture(t, executable);
+  const { env, codexDir } = fixture;
+  const live = path.join(codexDir, "auth.json");
+  const login = makeAuthJson("z@biz.com", "last", "rt-z");
+  fs.writeFileSync(live, login);
+  assert.equal(runCli(["save", "zzz"], env).status, 0);
+  return { ...fixture, live, login };
+}
+
+test("auto stays on the current login when quota is unavailable or empty", async (t) => {
+  const fixture = twoProfileFixture(t, "#!/bin/sh\necho launched\n");
+  const { env, live, login } = fixture;
+  const requests = [];
+  const { server, url } = await startMockUsageServer((req) => {
+    const id = req.headers["chatgpt-account-id"];
+    requests.push(id);
+    return id === "last" ? {} : { rate_limit: { allowed: true } };
+  });
+  t.after(() => server.close());
+  for (const endpoint of [env.CODEX_ACCT_USAGE_URL, url]) {
+    for (const interval of ["0", "20"]) {
+      const result = await runCliAsync(["auto", "--poll", interval], {
+        ...env,
+        CODEX_ACCT_USAGE_URL: endpoint,
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stdout, /launched/);
+      assert.doesNotMatch(result.stderr, /Auto-selected/);
+      assert.equal(fs.readFileSync(live, "utf8"), login);
+      assertCleanExit(fixture);
+    }
+  }
+  assert.deepEqual(requests, ["last", "last"]);
+});
+
+test("exec preserves the exit status and login for unconfirmed quota messages", async (t) => {
+  const fixture = twoProfileFixture(
+    t,
+    `#!/bin/sh
+echo "OpenAI Codex test" >&2
+echo "--------" >&2
+echo "session id: ${THREAD}" >&2
+echo "--------" >&2
+echo "test case: rate limit handling"
+echo "missing file" >&2
+exit 7
+`,
+  );
+  const { env, live, login } = fixture;
+  let calls = 0;
+  const { server, url } = await startMockUsageServer(() =>
+    ++calls === 1 ? { rate_limit: { allowed: true } } : {},
+  );
+  t.after(() => server.close());
+  for (const endpoint of [url, url, env.CODEX_ACCT_USAGE_URL]) {
+    const result = await runCliAsync(["exec", "test"], {
+      ...env,
+      CODEX_ACCT_USAGE_URL: endpoint,
+    });
+    assert.equal(result.status, 7, result.stderr);
+    assert.match(result.stderr, /missing file/);
+    assert.doesNotMatch(result.stderr, /Switched|STOPPED/);
+    assert.equal(fs.readFileSync(live, "utf8"), login);
+    assertCleanExit(fixture);
+  }
+  assert.equal(calls, 2);
+});
+
+test("auto and exec skip a fallback with unknown quota after a confirmed limit", async (t) => {
+  const { env, live, login, storeDir } = twoProfileFixture(
+    t,
+    `#!/bin/sh
+echo "OpenAI Codex test" >&2
+echo "--------" >&2
+echo "session id: ${THREAD}" >&2
+echo "--------" >&2
+echo "Usage limit reached" >&2
+exit 7
+`,
+  );
+  const { server, url } = await startMockUsageServer({
+    last: {
+      rate_limit: {
+        allowed: false,
+        primary_window: { reset_after_seconds: 90 },
+      },
+    },
+    "private-team": {},
+  });
+  t.after(() => server.close());
+  env.CODEX_ACCT_USAGE_URL = url;
+  const startup = await runCliAsync(["auto"], env);
+  assert.equal(startup.status, 1, startup.stderr);
+  assert.match(startup.stderr, /Could not verify quota/);
+  assert.equal(fs.readFileSync(live, "utf8"), login);
+  const before = Math.floor(Date.now() / 1000);
+  const failed = await runCliAsync(["exec", "test"], env);
+  assert.equal(failed.status, 7, failed.stderr);
+  assert.match(failed.stderr, /Could not verify fallback quota/);
+  assert.equal(fs.readFileSync(live, "utf8"), login);
+  const state = JSON.parse(fs.readFileSync(path.join(storeDir, "state.json")));
+  assert.ok(state.cooldowns.zzz >= before + 90);
+  assert.ok(state.cooldowns.zzz <= Math.floor(Date.now() / 1000) + 90);
+});
+
 test("exec resumes only the reported UUID and preserves history", async () => {
   const { root, codexDir, env } = makeEnv();
+  const { server, url } = await startMockUsageServer({
+    "acct-111": { rate_limit: { allowed: false } },
+    "acct-222": { rate_limit: { allowed: true } },
+  });
+  env.CODEX_ACCT_USAGE_URL = url;
   try {
     const fakeBin = path.join(root, "bin");
     fs.mkdirSync(fakeBin);
@@ -742,7 +983,7 @@ console.log("SUCCESS", acct, process.argv.slice(2).join(" "));
     const checkHistory = await seedHistory(codexDir);
     const fakeEnv = { ...env, PATH: `${fakeBin}:${env.PATH}` };
     for (const arg of ["missing", "--ephemeral"]) {
-      const stopped = runCli(["exec", arg], fakeEnv);
+      const stopped = await runCliAsync(["exec", arg], fakeEnv);
       assert.equal(stopped.status, 1);
       assert.match(stopped.stderr, /Stopped before switching/);
       assert.equal(
@@ -751,12 +992,12 @@ console.log("SUCCESS", acct, process.argv.slice(2).join(" "));
       );
       checkHistory();
     }
-    const res = runCli(["exec", "hello"], fakeEnv);
+    const res = await runCliAsync(["exec", "hello"], fakeEnv);
     assert.equal(res.status, 0, res.stderr + res.stdout);
     assert.ok(res.stdout.includes(`SUCCESS acct-222 exec resume ${THREAD} `));
     checkHistory();
     runCli(["use", "seat1"], env);
-    const json = runCli(
+    const json = await runCliAsync(
       [
         "exec",
         "--json",
@@ -782,6 +1023,7 @@ console.log("SUCCESS", acct, process.argv.slice(2).join(" "));
     assert.doesNotMatch(json.stdout, /hello/);
     checkHistory();
   } finally {
+    server.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
@@ -917,7 +1159,7 @@ test("a late usage response cannot overwrite a new leader and followers request 
   }
 });
 
-function openTerminal(shared, root, index, poll) {
+function openTerminal(shared, root, index, poll, extra = []) {
   const marker = path.join(root, "child-" + index);
   const child = spawn(
     process.execPath,
@@ -929,6 +1171,7 @@ function openTerminal(shared, root, index, poll) {
       "--",
       "resume",
       THREAD,
+      ...extra,
       "private-prompt",
     ],
     {
@@ -1104,7 +1347,9 @@ if (process.argv.includes("--help")) {
       PATH: `${bin}:${env.PATH}`,
       CODEX_ACCT_USAGE_URL: url,
     };
-    for (let i = 0; i < 3; i++) children.push(openTerminal(shared, root, i, 1));
+    // An option that cannot be replayed prevents an account switch.
+    for (let i = 0; i < 3; i++)
+      children.push(openTerminal(shared, root, i, 1, ["--worktree"]));
     await waitFor(
       () => children.every(({ marker }) => fs.existsSync(marker)),
       "three live terminals",
@@ -1166,6 +1411,204 @@ if (process.argv.includes("--help")) {
   }
 });
 
+test("a shared limit moves all terminals to a healthy account and resumes each chat", async () => {
+  const { root, env, codexDir } = makeEnv();
+  const busyId = "01920cb1-45c8-781a-8562-2cef5593a501";
+  const idleId = "01920cb1-45c8-781a-8562-2cef5593a502";
+  const newId = "01920cb1-45c8-781a-8562-2cef5593a503";
+  const reviewId = "01920cb1-45c8-781a-8562-2cef5593a504";
+  let limited = false;
+  const { server, url } = await startMockUsageServer((req) => ({
+    rate_limit: {
+      allowed: !(limited && req.headers["chatgpt-account-id"] === "acct-111"),
+      primary_window: { used_percent: 10, reset_after_seconds: 900 },
+    },
+  }));
+  const terminals = [];
+  try {
+    const live = path.join(codexDir, "auth.json");
+    for (const [name, acct] of [
+      ["seat2", "acct-222"],
+      ["seat1", "acct-111"],
+    ]) {
+      fs.writeFileSync(live, makeAuthJson(`${name}@biz.com`, acct, name));
+      assert.equal(runCli(["save", name], env).status, 0);
+    }
+    const locks = path.join(codexDir, "thread-writer-locks");
+    fs.mkdirSync(locks);
+    // One folder matches the UUID date. The other needs a full search.
+    for (const [id, day, parent] of [
+      [busyId, "2024/09/19", undefined],
+      [reviewId, "2026/12/22", busyId],
+      [idleId, "2026/12/22", undefined],
+    ]) {
+      const dir = path.join(codexDir, "sessions", day);
+      fs.mkdirSync(dir, { recursive: true });
+      const payload = { id, parent_thread_id: parent };
+      fs.writeFileSync(
+        path.join(dir, `rollout-${id}.jsonl`),
+        JSON.stringify({ type: "session_meta", payload }) + "\n",
+      );
+    }
+    const bin = path.join(root, "bin");
+    const calls = path.join(root, "calls");
+    const running = path.join(root, "running");
+    fs.mkdirSync(bin);
+    fs.writeFileSync(running, "");
+    fs.writeFileSync(calls, "");
+    fs.writeFileSync(
+      path.join(bin, "codex"),
+      `#!/bin/sh
+cd "$CODEX_HOME/thread-writer-locks"
+set -- node "$FAKE_CODEX" "$@"
+for id in $HELD; do set -- flock -n --no-fork "$id.lock" "$@"; done
+exec "$@"
+`,
+      { mode: 0o755 },
+    );
+    const fake = path.join(root, "fake.mjs");
+    fs.writeFileSync(
+      fake,
+      `import fs from "node:fs";
+const auth = JSON.parse(fs.readFileSync(process.env.CODEX_HOME + "/auth.json"));
+const acct = auth.tokens.account_id;
+fs.appendFileSync(process.env.CALLS, JSON.stringify([process.env.TERMINAL, acct, ...process.argv.slice(2)]) + "\\n");
+setInterval(() => {
+  if (!fs.existsSync(process.env.RUNNING)) process.exit(0);
+  if (process.env.TERMINAL === "busy" && acct === "acct-111" && fs.existsSync(process.env.RUNNING + "-limit"))
+    console.log("Your workspace is out of credits.");
+}, 50);
+`,
+    );
+    const open = (name, held, args) => {
+      const child = spawn(process.execPath, [BIN, "auto", ...args], {
+        env: {
+          ...env,
+          PATH: `${bin}:${env.PATH}`,
+          CODEX_ACCT_USAGE_URL: url,
+          CODEX_ACCT_FORCE_PTY: "1",
+          FAKE_CODEX: fake,
+          CALLS: calls,
+          RUNNING: name === "blocker" ? running + "-blocker" : running,
+          TERMINAL: name,
+          HELD: held.join(" "),
+        },
+        stdio: ["pipe", "ignore", "pipe"],
+      });
+      const record = { child, stderr: "" };
+      record.done = new Promise((resolve) => child.once("close", resolve));
+      child.stderr.on("data", (buf) => (record.stderr += buf));
+      terminals.push(record);
+      return record;
+    };
+    const readCalls = () =>
+      fs
+        .readFileSync(calls, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((s) => JSON.parse(s));
+    fs.writeFileSync(running + "-blocker", "");
+    const shared = [
+      open(
+        "busy",
+        [busyId, reviewId],
+        ["--poll", "0.5", "--", "-m", "x", "old"],
+      ),
+      open("idle", [idleId], ["--poll", "0.5"]),
+      open("new", [newId], ["--poll", "0.5"]),
+    ];
+    const blocker = open("blocker", [], ["--poll", "0"]);
+    await waitFor(() => readCalls().length === 4, "four terminals");
+    limited = true;
+    fs.writeFileSync(running + "-limit", "");
+    await waitFor(
+      () =>
+        shared.every(({ stderr }) =>
+          stderr.includes(`sessions: PID ${blocker.child.pid}.`),
+        ),
+      "blocked switch",
+    );
+    assert.equal(readCalls().length, 4);
+    assert.equal(parseAuthMeta(live).accountId, "acct-111");
+
+    fs.unlinkSync(running + "-blocker");
+    await blocker.done;
+    await waitFor(() => readCalls().length === 7, "coordinated resume");
+    await waitFor(() => {
+      const report = runCli(["sessions", "--json"], env).stdout;
+      return (
+        report.match(/"follower"/g)?.length === 2 && report.includes('"leader"')
+      );
+    }, "monitor roles");
+    assert.deepEqual(readCalls().slice(4).sort(), [
+      [
+        "busy",
+        "acct-222",
+        "--no-daemon",
+        "resume",
+        busyId,
+        "-m",
+        "x",
+        "Continue from where you stopped.",
+      ],
+      ["idle", "acct-222", "--no-daemon", "resume", idleId],
+      ["new", "acct-222", "--no-daemon"],
+    ]);
+    assert.equal(parseAuthMeta(live).accountId, "acct-222");
+    await delay(1500);
+    assert.equal(readCalls().length, 7);
+    fs.unlinkSync(running);
+    for (const { done, stderr } of shared) assert.equal(await done, 0, stderr);
+    assert.deepEqual(
+      fs.readdirSync(path.join(codexDir, ".codex-acct-locks")),
+      [],
+    );
+  } finally {
+    for (const { child } of terminals) {
+      if (child.exitCode === null && !child.signalCode) child.kill();
+    }
+    fs.rmSync(path.join(root, "running"), { force: true });
+    fs.rmSync(path.join(root, "running-blocker"), { force: true });
+    await Promise.all(terminals.map(({ done }) => done));
+    server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a dead failover leader releases the waiting terminals on the old account", async () => {
+  const { root, env, codexDir } = makeEnv();
+  try {
+    const live = path.join(codexDir, "auth.json");
+    fs.writeFileSync(live, makeAuthJson("a@biz.com", "acct-111", "rt-a"));
+    assert.equal(runCli(["save", "seat1"], env).status, 0);
+    const dead = spawnSync("true").pid;
+    const code = `
+import { currentFailover, runFailover } from "${new URL("../src/failover.mjs", import.meta.url)}";
+import { withSession } from "${new URL("../src/store.mjs", import.meta.url)}";
+await withSession(async () => {
+  const request = { version: 1, id: "x", pid: ${dead}, from: "seat1", to: "seat2" };
+  console.log(currentFailover(), await runFailover(request));
+}, true);`;
+    const res = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", code],
+      {
+        env,
+        encoding: "utf8",
+        timeout: 5000,
+      },
+    );
+    assert.equal(res.stdout.trim(), "null seat1", res.stderr);
+    assert.deepEqual(
+      fs.readdirSync(path.join(codexDir, ".codex-acct-locks")),
+      [],
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 function startMockUsageServer(usageByAccount) {
   return new Promise((resolve, reject) => {
     const server = http.createServer(async (req, res) => {
@@ -1208,6 +1651,11 @@ execFileSync(process.execPath, [${JSON.stringify(BIN)}, "session-start"], {
 
 test("auto never guesses or forks when the hook is missing or resume fails", async () => {
   const { root, codexDir, env } = makeEnv();
+  const { server, url } = await startMockUsageServer({
+    "acct-111": {},
+    "acct-222": { rate_limit: { allowed: true } },
+  });
+  env.CODEX_ACCT_USAGE_URL = url;
   try {
     const fakeBin = path.join(root, "bin");
     fs.mkdirSync(fakeBin);
@@ -1238,7 +1686,7 @@ process.exit(2);
       CALLS: calls,
       CODEX_ACCT_FORCE_PTY: "1",
     };
-    const missing = runCli(["auto", "--poll", "0"], fakeEnv);
+    const missing = await runCliAsync(["auto", "--poll", "0"], fakeEnv);
     assert.equal(missing.status, 2, missing.stderr);
     assert.match(missing.stderr, /Stopped before switching/);
     assert.equal(
@@ -1246,7 +1694,7 @@ process.exit(2);
       "acct-111",
     );
     runCli(["use", "seat1"], env);
-    const denied = runCli(["auto", "--", "resume", THREAD], fakeEnv);
+    const denied = await runCliAsync(["auto", "--", "resume", THREAD], fakeEnv);
     assert.equal(denied.status, 3, denied.stderr);
     assert.match(denied.stderr, /invalid_encrypted_content/);
     assert.deepEqual(
@@ -1259,6 +1707,7 @@ process.exit(2);
     );
     checkHistory();
   } finally {
+    server.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

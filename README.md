@@ -22,10 +22,10 @@ and usage endpoint read its latest quota result. There is no daemon to install.
   Explicit status checks, TUI refreshes and checks of alternative profiles can
   make additional requests.
 - Each terminal still watches its own PTY output when available. A possible
-  limit can request an earlier check from the leader. With several wrapped
-  sessions active, a shared limit reading warns the terminals and leaves
-  running work and the login in place. The monitor does not rotate accounts
-  round-robin or coordinate a restart across terminals.
+  limit can request an earlier check from the leader. If the API confirms
+  the limit and another profile has verified quota, eligible `auto` sessions
+  switch together and reopen their chats. If any wrapper blocks recovery,
+  the sessions keep running on the current login.
 - `--poll <seconds>` sets the interval used when that terminal leads. A
   follower adopts its own interval if it takes over. `--poll 0` opts that
   terminal out of periodic monitoring. Its startup and event checks remain
@@ -106,9 +106,7 @@ use the [equivalent inline TOML configuration](https://developers.openai.com/cod
   "hooks": {
     "SessionStart": [
       {
-        "hooks": [
-          { "type": "command", "command": "codex-acct session-start" }
-        ]
+        "hooks": [{ "type": "command", "command": "codex-acct session-start" }]
       }
     ]
   }
@@ -165,23 +163,23 @@ codex-acct exec "fix failing tests"
 
 ## Commands
 
-| Command                                                             | Purpose                                               |
-| ------------------------------------------------------------------- | ----------------------------------------------------- |
-| `codex-acct` / `tui [--offline]`                                    | Interactive status & switcher TUI                     |
-| `codex-acct status [--offline] [--json]`                            | Print account limits table (`list`, `ls`)             |
-| `codex-acct doctor [--json]`                                        | Check local setup without switching accounts          |
-| `codex-acct sessions [--json]`                                      | List wrapper PIDs, elapsed times and monitor roles    |
-| `codex-acct save <name>`                                            | Snapshot current `~/.codex/auth.json`                 |
-| `codex-acct add <name> [login args...]`                             | Stash current login, run `codex login`, save profile  |
-| `codex-acct use <name>`                                             | Switch active account (daemon-safe + token sync-back) |
-| `codex-acct next [--resume\|--fork]`                                | Switch to next healthiest account                     |
-| `codex-acct auto [--resume] [--no-prompt] [--poll <sec>] [--force]` | Fully-auto interactive session (alias: `run`)         |
-| `codex-acct exec [args...]`                                         | `codex exec` with automatic rate-limit failover       |
-| `codex-acct rm <name>`                                              | Delete a saved profile                                |
+| Command                                                                    | Purpose                                               |
+| -------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `codex-acct` / `tui [--offline]`                                           | Interactive status & switcher TUI                     |
+| `codex-acct status [--offline] [--json]`                                   | Print account limits table (`list`, `ls`)             |
+| `codex-acct doctor [--json]`                                               | Check local setup without switching accounts          |
+| `codex-acct sessions [--json]`                                             | List wrapper PIDs, elapsed times and monitor roles    |
+| `codex-acct save <name>`                                                   | Snapshot current `~/.codex/auth.json`                 |
+| `codex-acct add <name> [login args...]`                                    | Stash current login, run `codex login`, save profile  |
+| `codex-acct use <name>`                                                    | Switch active account (daemon-safe + token sync-back) |
+| `codex-acct next [--resume [UUID] \| --fork]`                              | Switch to next healthiest account                     |
+| `codex-acct auto [--resume [UUID]] [--no-prompt] [--poll <sec>] [--force]` | Fully-auto interactive session (alias: `run`)         |
+| `codex-acct exec [args...]`                                                | `codex exec` with automatic rate-limit failover       |
+| `codex-acct rm <name>`                                                     | Delete a saved profile                                |
 
 ## TUI Keys
 
-`↑/↓` or `j/k` move · `Enter`/`s` switch · `a` auto-best · `c` launch · `R` resume `--last` · `r` refresh · `q` quit
+`↑/↓` or `j/k` move · `Enter`/`s` switch · `a` auto-best · `c` launch · `h` history picker · `R` resume latest · `r` refresh · `q` quit
 
 ## Optional Zsh Alias (`~/.zshrc`)
 
@@ -217,26 +215,39 @@ fi
   Backups contain login credentials. New and legacy `_unsaved_*` entries are
   excluded from selection and usage checks. You can remove a backup with
   `codex-acct rm <exact-backup-name>`.
-- Multiple wrapped sessions can use the same login. Account changes,
-  including automatic switches, are blocked while another wrapped session
-  uses the same Codex home. Close the other session before switching.
+- Multiple wrapped sessions can use the same login. Manual account changes
+  are blocked while another wrapped session uses the same Codex home.
+  Close the other session before switching. Automatic switches in `auto`
+  move all sessions together, as described in Notes.
   This guard coordinates local `codex-acct` processes only. Plain Codex,
   desktop apps and other tools can still change the login independently.
   If the wrapper detects a changed identity during recovery, it stops.
 
 ## History and recovery
 
+Press `h` on the selected profile or run `codex-acct auto -- resume` to
+choose an older chat. Use `codex-acct auto -- resume --all` to include
+other directories. With `auto`, `run` or `next`, use `--resume <UUID>` for
+a specific chat. Bare `--resume` and the `R` key ask Codex for the latest
+chat in the current directory. Put a follow-up prompt after the separator,
+as in `codex-acct auto --resume -- "Continue the tests"`.
+
+If Codex reports that a chat is open in another app, continue in that
+terminal or app, or let its work finish and exit it before retrying here.
+Choosing the UUID does not take over a chat that is still open elsewhere.
+
 The wrapper never edits Codex's SQLite databases, active transcripts or archives.
 Older versions changed local ownership fields. This update leaves existing data
 as it finds it and cannot reconstruct previously overwritten ownership.
 
-- For interactive recovery, the hook identifies the chat. You can also explicitly
-  select a known thread with `codex-acct auto -- resume <UUID>`.
+- For interactive recovery on Linux, the wrapper finds the open chat from the
+  thread lock that Codex holds. It reads only the thread metadata line. On other
+  systems, the SessionStart hook identifies the chat. You can also explicitly
+  select a known thread with `codex-acct auto --resume <UUID>`.
 - For `exec`, the wrapper reads the session ID from Codex's startup header or
   the first `thread.started` event in JSON mode.
 - Automatic retries use that UUID. If it is missing or ambiguous, the wrapper
-  stops before switching. It never guesses the latest chat. Explicit commands
-  such as `next --resume` and `auto --resume` still request Codex's latest chat.
+  stops before switching. It never guesses the latest chat.
 - Recovery keeps supported launch options, including the working directory,
   model, profile, sandbox, approval policy, configuration overrides and JSON
   output. The original prompt and images are omitted. Unsupported options
@@ -249,7 +260,9 @@ as it finds it and cannot reconstruct previously overwritten ownership.
 ## Notes
 
 - **Shared history & token safety:** Keeps one `~/.codex` directory, stops/restarts `codex app-server daemon` on switch, and syncs refreshed OAuth tokens back before swapping.
+- **Shared recovery** applies when several `auto` sessions are active. When the usage API confirms the limit and another account has verified quota, all sessions stop, one session changes the login, and each terminal resumes its own chat. Only a chat that shows a limit message gets the continuation prompt. An `exec` session, a `--poll 0` session, a session from an older version, or a chat that cannot be identified blocks the switch. The message shows the PIDs to close or restart.
 - **Single-session recovery** applies when only one wrapped session is active. On a confirmed limit the wrapper stops the child, marks the profile in cooldown and checks for a healthy fallback. With a verified session ID it requests a native resume on that profile. Use `--no-prompt` to omit the continuation prompt.
-- **Limit detection:** Recognizes usage-limit, rate-limit, and workspace credit-exhausted responses (`rate_limit_reached_type`, e.g. `workspace_member_credits_depleted`) from both the usage API and Codex output.
+- **Limit detection** covers usage limits and exhausted workspace credits. After a failed `exec`, a limit message triggers a fresh quota check. Only a confirmed limit starts a cooldown. If the check fails or quota is still available, `exec` keeps the login and returns the original exit code.
+- **Unavailable quota** includes empty usage responses. At startup, `auto` keeps the current login through temporary outages unless it is expired, rejected or on cooldown. Automatic switches require a verified quota reading for the destination profile.
 - **All accounts limited:** Stops cleanly (exit code 0), rings terminal bell (and `notify-send` if available), and prints the earliest reset time. It does not wait or loop.
 - **Enterprise privacy:** Keep all seats within the same Enterprise org, and avoid running two different accounts concurrently in the same `~/.codex` folder.

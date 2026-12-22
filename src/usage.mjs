@@ -66,7 +66,10 @@ export function earliestResetInfo(snaps) {
 function parseWindow(raw) {
   if (!raw || typeof raw !== "object") return null;
   return {
-    usedPercent: typeof raw.used_percent === "number" ? raw.used_percent : null,
+    usedPercent:
+      Number.isFinite(raw.used_percent) && raw.used_percent >= 0
+        ? raw.used_percent
+        : null,
     limitWindowSeconds:
       typeof raw.limit_window_seconds === "number"
         ? Math.floor(raw.limit_window_seconds)
@@ -126,8 +129,8 @@ export async function fetchUsage(meta, timeoutMs = REQUEST_TIMEOUT_MS) {
       error: signal.aborted ? "Timeout" : "Invalid JSON response",
     };
   }
-  if (!body || typeof body !== "object") {
-    return { ok: false, error: "Unexpected usage payload" };
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return { ok: false, error: "Quota unknown (invalid usage response)" };
   }
 
   const rl =
@@ -146,7 +149,7 @@ export async function fetchUsage(meta, timeoutMs = REQUEST_TIMEOUT_MS) {
         ? reachedRaw.type
         : "";
 
-  return {
+  const usage = {
     ok: true,
     planType: String(body.plan_type || meta.planClaim || ""),
     allowed: typeof rl.allowed === "boolean" ? rl.allowed : null,
@@ -161,9 +164,30 @@ export async function fetchUsage(meta, timeoutMs = REQUEST_TIMEOUT_MS) {
         ? cr.overage_limit_reached
         : null,
     balance: cr.balance ?? null,
-    rateLimitReachedType: reachedType,
+    rateLimitReachedType: reachedType.trim(),
     fetchedAt: Date.now(),
   };
+  // A successful HTTP response can contain only metadata or an error object.
+  // Accept partial quota responses, including a window with zero usage.
+  if (
+    usage.allowed === null &&
+    usage.limitReached === null &&
+    usage.primary?.usedPercent == null &&
+    usage.secondary?.usedPercent == null &&
+    !usage.unlimited &&
+    !usage.overageLimitReached &&
+    !usage.rateLimitReachedType
+  ) {
+    return { ok: false, error: "Quota unknown (missing usage data)" };
+  }
+  return usage;
+}
+
+// An unavailable quota reading alone is not a reason to change a live login.
+export function keepActiveProfile(snap) {
+  if (!snap || snap.cooldownSec > 0) return false;
+  if (snap.usage?.ok) return !isUsageLimited(snap.usage);
+  return !snap.meta.expired && ![401, 403].includes(snap.usage?.httpStatus);
 }
 
 export async function collectSnapshots({
@@ -189,12 +213,12 @@ export async function collectSnapshots({
   });
 
   if (fetchRemote && items.length > 0) {
-    // Interactive startup only needs the shared current reading when the
-    // active profile is healthy. Status and TUI refreshes still query all.
+    // Skip alternative profiles when the current login can stay in place.
+    // Status and TUI refreshes still query all profiles.
     const current = items.find((item) => item.active);
     if (current && readActive) {
       current.usage = await readActive(current.meta);
-      if (scoreAccount(current)[0] < 3) return items;
+      if (keepActiveProfile(current)) return items;
     }
     await Promise.all(
       items.map(async (item) => {

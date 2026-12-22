@@ -3,6 +3,7 @@ import { once } from "node:events";
 import { notifyAllLimited, runAutoSession, stripAnsi } from "./auto.mjs";
 import {
   execSessionId,
+  explicitSessionId,
   isLocalSession,
   recordSessionStart,
   recoveryOptions,
@@ -26,12 +27,15 @@ import {
 import { runTui } from "./tui.mjs";
 import {
   collectSnapshots,
+  fetchUsage,
   formatDuration,
   formatStatusCell,
   formatWindowCell,
+  isUsageLimited,
   pad,
   pickBestAccount,
   scoreAccount,
+  usageResetSeconds,
   windowResetStr,
 } from "./usage.mjs";
 
@@ -50,11 +54,13 @@ Usage:
   codex-acct save <name>          Save current ~/.codex/auth.json as <name>
   codex-acct add <name> [args...] Stash current login, run 'codex login', save as <name>
   codex-acct use <name>           Switch active account (daemon-safe, alias: switch)
-  codex-acct next [--resume|--fork] [--offline]
+  codex-acct next [--resume [UUID] | --fork] [--offline]
                                   Switch to next healthiest account (optionally resume/fork)
-  codex-acct auto [--resume] [--no-prompt] [--poll <sec>] [--force] [-- codex args...]
-                                  Monitor limits and resume the exact thread (alias: run).
+  codex-acct auto [--resume [UUID]] [--no-prompt] [--poll <sec>] [--force] [-- codex args...]
+                                  Monitor limits and recover the exact thread (alias: run).
                                   New interactive threads require the SessionStart hook.
+  --resume [UUID]                 Resume a specific chat or the latest in this directory.
+  codex-acct auto -- resume       Choose a chat from the Codex history picker.
   codex-acct session-start        Record the current UUID for auto (Codex hook only)
   codex-acct doctor [--json]      Check local setup and account state without switching
   codex-acct sessions [--json]    List active wrappers and monitor roles for this home
@@ -122,6 +128,29 @@ function printSessions(json) {
   return 0;
 }
 
+// Consume only wrapper arguments. Leave everything after auto's -- untouched.
+function takeResumeArgs(args) {
+  const isResume = (arg) => arg === "--resume" || arg.startsWith("--resume=");
+  const index = args.findIndex(isResume);
+  if (index < 0) return [];
+  const [flag] = args.splice(index, 1);
+  if (args.some(isResume)) {
+    throw new Error("Specify --resume only once.");
+  }
+  let value = flag.slice("--resume=".length);
+  if (flag === "--resume") {
+    if (args[index] === undefined || args[index].startsWith("-")) {
+      return ["resume", "--last"];
+    }
+    [value] = args.splice(index, 1);
+  }
+  const id = explicitSessionId(["resume", value]);
+  if (!id) {
+    throw new Error("--resume expects a UUID. Put any prompt after --.");
+  }
+  return ["resume", id];
+}
+
 function launchCodex(args) {
   const codexBin = findCodexBin();
   if (!codexBin) {
@@ -181,6 +210,11 @@ async function runExecWithFailover(execArgs) {
         notifyAllLimited(snaps);
         return 1;
       }
+      if (!nxt.usage?.ok) {
+        throw new Error(
+          "Could not verify quota. Select a saved profile with 'codex-acct use'.",
+        );
+      }
       await withStoreLock(() => switchTo(nxt.name, active));
       active = nxt.name;
     }
@@ -204,14 +238,27 @@ async function runExecWithFailover(execArgs) {
       return code;
     }
 
+    // A prompt, tool output or test failure can mention rate limits. Only a
+    // fresh quota check can authorize a cooldown and retry under another login.
     checkActiveProfile(active);
-    await withStoreLock(() => markCooldown(active));
-    const snaps = await collectSnapshots({ fetchRemote: true });
+    const snaps = await collectSnapshots({ readActive: fetchUsage });
+    const usage = snaps.find((s) => s.active)?.usage;
+    if (!isUsageLimited(usage)) return code;
+    await withStoreLock(() => {
+      checkActiveProfile(active);
+      markCooldown(active, usageResetSeconds(usage));
+    });
     const nxt = pickBestAccount(snaps, tried);
     if (!nxt || scoreAccount(nxt)[0] >= 4) {
       notifyAllLimited(
         snaps,
         `'${active}' hit its limit and no healthy fallback account is available.`,
+      );
+      return code;
+    }
+    if (!nxt.usage?.ok) {
+      console.error(
+        "[codex-acct] Could not verify fallback quota. Login unchanged.",
       );
       return code;
     }
@@ -310,9 +357,12 @@ export async function main(argv) {
     }
 
     if (cmd === "next") {
+      const resumeArgs = takeResumeArgs(args);
       const offline = args.includes("--offline");
-      const doResume = args.includes("--resume");
       const doFork = args.includes("--fork");
+      if (resumeArgs.length && doFork) {
+        throw new Error("Choose either --resume or --fork.");
+      }
       const snaps = await collectSnapshots({ fetchRemote: !offline });
       if (snaps.length < 2) {
         throw new Error(
@@ -330,7 +380,7 @@ export async function main(argv) {
         console.log(
           `Switched active Codex account to '${nxt.name}' (${whoLabel(meta)}).`,
         );
-        if (doResume) return launchCodex(["resume", "--last"]);
+        if (resumeArgs.length) return launchCodex(resumeArgs);
         if (doFork) return launchCodex(["fork", "--last"]);
         return 0;
       });
@@ -341,7 +391,7 @@ export async function main(argv) {
       const ownArgs = sepIdx >= 0 ? args.slice(0, sepIdx) : args;
       const passArgs = sepIdx >= 0 ? args.slice(sepIdx + 1) : [];
 
-      let resumeOnStart = false;
+      const resumeArgs = takeResumeArgs(ownArgs);
       let noPrompt = false;
       let forceStart = false;
       let pollIntervalSec = 20;
@@ -349,9 +399,7 @@ export async function main(argv) {
 
       for (let i = 0; i < ownArgs.length; i++) {
         const tok = ownArgs[i];
-        if (tok === "--resume") {
-          resumeOnStart = true;
-        } else if (tok === "--no-prompt") {
+        if (tok === "--no-prompt") {
           noPrompt = true;
         } else if (tok === "--force") {
           forceStart = true;
@@ -374,8 +422,7 @@ export async function main(argv) {
       }
 
       return await runAutoSession({
-        initialArgs: [...extra, ...passArgs],
-        resumeOnStart,
+        initialArgs: [...resumeArgs, ...extra, ...passArgs],
         forceStart,
         continuePrompt: noPrompt ? "" : "Continue from where you stopped.",
         pollIntervalSec,

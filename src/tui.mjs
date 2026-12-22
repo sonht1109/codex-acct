@@ -126,7 +126,10 @@ export async function runTui({ fetchRemote = true } = {}) {
 
     lines.push(`${ANSI.cyan}${truncate(` ${message}`, cols)}${ANSI.reset}`);
     const keys =
-      " [↑/↓ j/k] Move  [Enter/s] Switch  [a] Auto-best  [c] Launch  [R] Resume --last  [r] Refresh  [q] Quit ";
+      " [c] Launch  [h] History  [R] Resume last  [r] Refresh  [q] Quit ";
+    lines.push(
+      `${ANSI.reverse}${pad(" [↑/↓ j/k] Move  [Enter/s] Switch  [a] Auto-best", cols)}${ANSI.reset}`,
+    );
     lines.push(`${ANSI.reverse}${pad(keys, cols)}${ANSI.reset}`);
 
     process.stdout.write(ANSI.clear + lines.slice(0, rows).join("\n"));
@@ -167,7 +170,8 @@ export async function runTui({ fetchRemote = true } = {}) {
         render();
         return;
       }
-      if (key.name === "r") {
+      // readline reports key.name === "r" for both r and Shift+R.
+      if (key.sequence === "r") {
         busy = true;
         message = "Refreshing usage...";
         render();
@@ -227,19 +231,11 @@ export async function runTui({ fetchRemote = true } = {}) {
         }
         return;
       }
-      if ((key.sequence === "c" || key.sequence === "R") && snaps.length > 0) {
-        const cur = snaps[selected];
-        busy = true;
-        try {
-          finish({
-            selectedProfile: cur.name,
-            resumeOnStart: key.sequence === "R",
-          });
-        } catch (err) {
-          busy = false;
-          message = `Switch failed: ${err.message}`;
-          render();
-        }
+      if (["c", "h", "R"].includes(key.sequence) && snaps.length > 0) {
+        const initialArgs = [];
+        if (key.sequence !== "c") initialArgs.push("resume");
+        if (key.sequence === "R") initialArgs.push("--last");
+        finish({ selectedProfile: snaps[selected].name, initialArgs });
       }
     };
 

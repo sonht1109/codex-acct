@@ -3,10 +3,18 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  currentFailover,
+  failoverBlockers,
+  proposeFailover,
+  runFailover,
+} from "./failover.mjs";
+import {
+  createThreadFinder,
   explicitSessionId,
   interactiveSessionId,
   isLocalSession,
   recoveryOptions,
+  waitForThreadRelease,
 } from "./session.mjs";
 import { hasPtySupport } from "./pty.mjs";
 import { hookHealth } from "./doctor.mjs";
@@ -17,9 +25,11 @@ import {
   findCodexBin,
   sameAccountIdentity,
   liveAuthPath,
+  liveSessions,
   markCooldown,
   parseAuthMeta,
   sessionCount,
+  setSessionMode,
   withSession,
   switchTo,
   withStoreLock,
@@ -30,6 +40,7 @@ import {
   formatDuration,
   formatStatusCell,
   isUsageLimited,
+  keepActiveProfile,
   pickBestAccount,
   scoreAccount,
   usageResetSeconds,
@@ -195,29 +206,96 @@ async function runAttempt(
   let limitTriggered = null;
   let encryptedContentHit = false;
   let closed = false;
-  let warned = false;
+  let warning = "";
   let monitorError = false;
+  const findThread = createThreadFinder();
+  let thread = {};
+
+  // Keep the last known chat, because the locks disappear when Codex exits.
+  function trackThread() {
+    if (!local || closed) return;
+    const found = findThread(child.pid);
+    if (found) {
+      thread = found;
+      return;
+    }
+    if (thread.id) return;
+    try {
+      thread = { id: interactiveSessionId(sessionDir, codexArgs) };
+    } catch {
+      // Missing attempt metadata must never select a different thread.
+    }
+  }
+
+  const canResume = () =>
+    attempt.canReplay && Boolean(thread.id || thread.fresh);
+
+  function warnOnce(message) {
+    if (message && message !== warning) {
+      console.error(`\n[codex-acct] ${message}`);
+    }
+    warning = message;
+  }
+
+  function join(request) {
+    if (closed || limitTriggered) return;
+    trackThread();
+    // The leader must follow its own request, or the others wait for nothing.
+    if (!canResume() && request.pid !== process.pid) return;
+    limitTriggered = { limited: true, request };
+    supervised.stop();
+  }
+
+  // One login serves all terminals. Stop them only when each one can resume
+  // and another account has quota.
+  async function coordinate(verdict) {
+    trackThread();
+    const blocked = failoverBlockers();
+    if (!canResume() || blocked.length) {
+      warnOnce(
+        "Shared account limit reached. Cannot switch yet. " +
+          (blocked.length
+            ? `Close or restart these codex-acct sessions: PID ${blocked.join(", ")}.`
+            : "The chat in this terminal cannot be resumed automatically."),
+      );
+      return;
+    }
+    // The lowest PID leads, so the terminals do not all query each account.
+    const leader = Math.min(...liveSessions().map(({ pid }) => pid));
+    if (process.pid !== leader || Date.now() < attempt.hold.until) return;
+    const snaps = await collectSnapshots({ fetchRemote: true });
+    const next = pickBestAccount(snaps, new Set([attempt.name]));
+    if (!next?.usage?.ok || scoreAccount(next)[0] >= 4) {
+      attempt.hold.until = Date.now() + 60_000;
+      warnOnce(
+        "Shared account limit reached. No other account has verified quota.",
+      );
+      return;
+    }
+    if (closed) return;
+    const request = await proposeFailover(
+      attempt.name,
+      next.name,
+      verdict.resetSec,
+    );
+    if (request) join(request);
+  }
 
   const triggerVerify = async (sourceText, urgent = false) => {
     if (verifying || limitTriggered || closed) return;
     verifying = true;
     try {
       const verdict = await verifyActiveLimited(attempt, sourceText, urgent);
-      if (closed) return;
+      if (closed || limitTriggered) return;
       monitorError = false;
-      // A quota reading is shared. It is not permission to interrupt all
-      // the terminals using this login.
-      if (verdict.limited && (warned || sessionCount() > 1)) {
-        if (!warned) {
-          console.error(
-            "\n[codex-acct] Shared account limit reached. Other wrapped sessions are active. Leaving the login and running work unchanged.",
-          );
-          warned = true;
-        }
+      if (verdict.limited && sessionCount() > 1) {
+        // Text on one screen is not enough to stop the other terminals.
+        if (verdict.confirmedByApi) await coordinate(verdict);
         return;
       }
-      if (verdict.confirmedByApi && !verdict.limited) warned = false;
+      if (verdict.confirmedByApi && !verdict.limited) warnOnce("");
       if (verdict.changed || verdict.limited) {
+        trackThread();
         limitTriggered = verdict;
         supervised.stop();
       }
@@ -252,17 +330,32 @@ async function runAttempt(
       ? setInterval(
           () => {
             if (closed || limitTriggered) return;
+            const request = currentFailover();
+            if (request?.from === attempt.name) {
+              join(request);
+              return;
+            }
             void triggerVerify(recentText);
           },
           Math.min(pollIntervalMs, 400),
         )
       : null;
 
+  const threadTimer = setInterval(() => {
+    if (closed || limitTriggered) return;
+    trackThread();
+    if (pollIntervalMs > 0) {
+      // A lock conflict is harmless. The next tick tries again.
+      setSessionMode(canResume() ? "ready" : "poll").catch(() => {});
+    }
+  }, 1000);
+
   let code;
   try {
     code = await supervised.exit;
   } finally {
     closed = true;
+    clearInterval(threadTimer);
     clearInterval(logTimer);
     clearInterval(pollTimer);
   }
@@ -277,7 +370,7 @@ async function runAttempt(
   // Catch limits that occurred right before Codex exited.
   if (
     !limitTriggered &&
-    !warned &&
+    !warning &&
     ((code ?? 0) !== 0 || TRIGGER_LIMIT_RE.test(recentText))
   ) {
     const verdict = await verifyActiveLimited(attempt, recentText, true).catch(
@@ -287,17 +380,23 @@ async function runAttempt(
       limitTriggered = verdict;
     }
   }
-  let sessionId = null;
-  try {
-    if (local && limitTriggered) {
-      sessionId = interactiveSessionId(sessionDir, codexArgs);
+  if (local && limitTriggered && !thread.id && !thread.fresh) {
+    try {
+      thread = { id: interactiveSessionId(sessionDir, codexArgs) };
+    } catch {
+      // Missing attempt metadata must never select a different thread.
     }
-  } catch {
-    // Missing attempt metadata must never select a different thread.
+  }
+  if (limitTriggered && thread.id && !(await waitForThreadRelease(thread.id))) {
+    console.error(
+      "[codex-acct] The stopped Codex process still holds this chat. The resume can fail.",
+    );
   }
   return {
     code: code ?? 1,
-    sessionId,
+    sessionId: thread.id ?? null,
+    fresh: Boolean(thread.fresh),
+    bannerSeen: STRICT_BANNER_RE.test(recentText),
     limitTriggered,
     encryptedContentHit,
   };
@@ -346,7 +445,6 @@ export function runAutoSession(options = {}) {
 
 async function runInteractive({
   initialArgs = [],
-  resumeOnStart = false,
   selectedProfile = null,
   forceStart = false,
   continuePrompt = "Continue from where you stopped.",
@@ -373,10 +471,7 @@ async function runInteractive({
 
   if (!selectedProfile) {
     const current = snaps.find((s) => s.active);
-    const currentHealthy = current && scoreAccount(current)[0] < 3;
-
-    // Stay sticky on the active account until it hits its limit or expires.
-    if (!currentHealthy) {
+    if (!keepActiveProfile(current)) {
       const best = pickBestAccount(snaps);
       if (!best) {
         throw new Error("No available account found.");
@@ -386,19 +481,44 @@ async function runInteractive({
         return 0;
       }
       if (!best.active) {
-        const meta = await withStoreLock(() => switchTo(best.name, active));
-        active = best.name;
+        if (!best.usage?.ok) {
+          throw new Error(
+            "Could not verify quota for another profile. Login unchanged.",
+          );
+        }
+        const request =
+          sessionCount() > 1 && pollIntervalMs > 0
+            ? await proposeFailover(
+                active,
+                best.name,
+                usageResetSeconds(current?.usage),
+              )
+            : null;
+        if (request) {
+          active = await runFailover(request);
+          if (active !== request.to) {
+            throw new Error("Could not switch the shared login. Try again.");
+          }
+        } else {
+          await withStoreLock(() => switchTo(best.name, active));
+          active = best.name;
+        }
+        const meta = parseAuthMeta(liveAuthPath());
         console.error(
-          `[codex-acct] Auto-selected '${best.name}' (${whoLabel(meta)}).`,
+          `[codex-acct] Auto-selected '${active}' (${whoLabel(meta)}).`,
         );
       }
     }
   }
 
-  const tried = new Set();
-  let currentArgs = resumeOnStart
-    ? ["resume", "--last", ...initialArgs]
-    : [...initialArgs];
+  let canReplay = true;
+  try {
+    recoveryOptions(initialArgs);
+  } catch {
+    canReplay = false;
+  }
+  const hold = { until: 0 };
+  let currentArgs = [...initialArgs];
   const usePtyWrapper =
     ((process.stdin.isTTY && process.stdout.isTTY) ||
       process.env.CODEX_ACCT_FORCE_PTY === "1") &&
@@ -409,7 +529,11 @@ async function runInteractive({
     );
   }
 
-  if (isLocalSession(currentArgs) && !explicitSessionId(currentArgs)) {
+  if (
+    isLocalSession(currentArgs) &&
+    !explicitSessionId(currentArgs) &&
+    !fs.existsSync("/proc/locks")
+  ) {
     const hook = hookHealth(initialArgs);
     if (hook.status !== "ok") {
       console.error(
@@ -420,9 +544,13 @@ async function runInteractive({
 
   if (!active) throw new Error("No active Codex profile.");
   while (true) {
+    const pending = pollIntervalMs > 0 && currentFailover();
+    if (pending) active = await runFailover(pending);
     checkActiveProfile(active);
     const attempt = {
       name: active,
+      canReplay,
+      hold,
       meta: parseAuthMeta(liveAuthPath()),
       monitor,
     };
@@ -431,6 +559,34 @@ async function runInteractive({
       usePtyWrapper,
       attempt,
     });
+
+    const request = res.limitTriggered?.request;
+    if (request) {
+      active = await runFailover(request);
+      const switched = active !== request.from;
+      if (switched) {
+        console.error(
+          `\n[codex-acct] '${request.from}' hit limit -> switched to '${active}' in all terminals. Resuming session...\n`,
+        );
+      } else {
+        hold.until = Date.now() + 300_000;
+        console.error(
+          `\n[codex-acct] Login unchanged. Reopening the session on '${active}'.\n`,
+        );
+      }
+      if (res.sessionId) {
+        currentArgs = [
+          "resume",
+          res.sessionId,
+          ...recoveryOptions(initialArgs),
+        ];
+        // An idle chat has no work to continue.
+        if (switched && res.bannerSeen && continuePrompt) {
+          currentArgs.push(continuePrompt);
+        }
+      }
+      continue;
+    }
 
     if (res.encryptedContentHit && (res.code !== 0 || res.limitTriggered)) {
       console.error(
@@ -450,13 +606,12 @@ async function runInteractive({
       );
     }
     const limitName = active;
-    tried.add(limitName);
     await withStoreLock(() =>
       markCooldown(limitName, res.limitTriggered.resetSec || 1800),
     );
 
     const freshSnaps = await collectSnapshots({ fetchRemote: true });
-    const nxt = pickBestAccount(freshSnaps, tried);
+    const nxt = pickBestAccount(freshSnaps, new Set([limitName]));
     if (!nxt || scoreAccount(nxt)[0] >= 4) {
       notifyAllLimited(
         freshSnaps,
@@ -465,20 +620,28 @@ async function runInteractive({
       return 0;
     }
 
-    if (!res.sessionId) {
+    if (!res.sessionId && !res.fresh) {
       console.error(
         "\n[codex-acct] Could not identify a single local session. Stopped before switching. Check the SessionStart hook or select the conversation manually.",
       );
       return res.code || 1;
     }
 
+    if (!nxt.usage?.ok) {
+      console.error(
+        "[codex-acct] Could not verify fallback quota. Login unchanged.",
+      );
+      return res.code || 1;
+    }
     const options = recoveryOptions(initialArgs);
     const meta = await withStoreLock(() => switchTo(nxt.name, active));
     active = nxt.name;
     console.error(
       `\n[codex-acct] '${limitName}' hit limit -> switched to '${nxt.name}' (${whoLabel(meta)}). Resuming session...\n`,
     );
-    currentArgs = ["resume", res.sessionId, ...options];
-    if (continuePrompt) currentArgs.push(continuePrompt);
+    if (res.sessionId) {
+      currentArgs = ["resume", res.sessionId, ...options];
+      if (continuePrompt) currentArgs.push(continuePrompt);
+    }
   }
 }

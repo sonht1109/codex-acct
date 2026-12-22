@@ -46,6 +46,9 @@ function current(state, now) {
 // Only copy numeric and boolean quota fields. No arbitrary API response
 // strings, profile metadata, URLs, conversation IDs or authentication data.
 function quota(usage) {
+  if (usage.httpStatus === 401 || usage.httpStatus === 403) {
+    return { ...UNKNOWN, httpStatus: usage.httpStatus };
+  }
   if (!usage.ok) return UNKNOWN;
   return {
     ok: true,
@@ -109,7 +112,7 @@ export function sessionStatus() {
     let role = "unknown";
     if (mode === "off") role = "off";
     else if (leaders.has(pid)) role = "leader";
-    else if (mode === "poll") role = "follower";
+    else if (mode) role = "follower";
     return { pid, elapsedSec, role, blocksSwitch: pid !== process.pid };
   });
 }

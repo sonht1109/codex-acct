@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -91,7 +92,7 @@ function otherOwner(root, kind) {
   return null;
 }
 
-function homeLocks() {
+export function homeLocks() {
   return path.join(codexHome(), ".codex-acct-locks");
 }
 
@@ -102,7 +103,7 @@ export function liveSessions() {
   if (!fs.existsSync(root)) return [];
   const sessions = [];
   for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
-    const match = /^run-(\d+)-(?:(poll|off)-)?/.exec(entry.name);
+    const match = /^run-(\d+)-(?:(poll|off|ready|parked)-)?/.exec(entry.name);
     if (!entry.isDirectory() || !match) continue;
     const pid = Number(match[1]);
     if (!isPidAlive(pid)) continue;
@@ -154,20 +155,49 @@ export async function withWriterLock(roots, fn) {
   }
 }
 
+let ownSession = null;
+let modeQueue = Promise.resolve();
+
 export async function withSession(fn, polling = false) {
-  const release = await withStoreLock(() =>
-    registerOwner(homeLocks(), "run", polling ? "poll-" : "off-"),
-  );
+  const mode = polling ? "poll" : "off";
+  const dir = await withStoreLock(() => {
+    const root = homeLocks();
+    return fs.mkdtempSync(path.join(root, `run-${process.pid}-${mode}-`));
+  });
+  ownSession = { dir, mode };
   try {
     return await fn();
   } finally {
-    release();
+    await modeQueue;
+    fs.rmdirSync(ownSession.dir);
+    ownSession = null;
   }
 }
 
+// "ready" sessions can stop and resume their chat. "parked" sessions have no
+// Codex child. The lock prevents a directory scan from missing a rename.
+export function setSessionMode(mode) {
+  const change = modeQueue.then(async () => {
+    if (!ownSession || ownSession.mode === mode) return;
+    await withStoreLock(() => {
+      const dir = path.join(
+        homeLocks(),
+        `run-${process.pid}-${mode}-${randomUUID().slice(0, 8)}`,
+      );
+      fs.renameSync(ownSession.dir, dir);
+      ownSession = { dir, mode };
+    });
+  });
+  modeQueue = change.catch(() => {});
+  return change;
+}
+
 // Called under the writer lock before touching the daemon or login.
-function requireIdleHome() {
-  const pid = otherOwner(homeLocks(), "run");
+function requireIdleHome(allowParked = false) {
+  const pid = allowParked
+    ? liveSessions().find((s) => s.pid !== process.pid && s.mode !== "parked")
+        ?.pid
+    : otherOwner(homeLocks(), "run");
   if (pid) {
     throw new Error(
       `Another codex-acct session (pid ${pid}) is using this Codex home. Run 'codex-acct sessions' to see active wrappers. Close them before changing accounts.`,
@@ -491,7 +521,7 @@ export function saveCurrent(name) {
   return parseAuthMeta(dest);
 }
 
-export function switchTo(targetName, expected) {
+export function switchTo(targetName, expected, { allowParked = false } = {}) {
   if (expected !== undefined) checkActiveProfile(expected);
   validateName(targetName);
   const targetPath = profileAuthPath(targetName);
@@ -503,13 +533,13 @@ export function switchTo(targetName, expected) {
   const live = liveAuthPath();
   const active = parseAuthMeta(live);
   if (active.accessToken && sameAccountIdentity(active, targetMeta)) {
-    if (detectActiveProfile() !== targetName) requireIdleHome();
+    if (detectActiveProfile() !== targetName) requireIdleHome(allowParked);
     // Codex may have rotated credentials. Never replace the live copy here.
     atomicCopySecret(live, targetPath);
     setRecordedActive(targetName);
     return active;
   }
-  requireIdleHome();
+  requireIdleHome(allowParked);
   const wasRunning = daemonIsRunning();
   if (wasRunning && !daemonCmd("stop")) {
     throw new Error("Could not stop the Codex daemon. Login unchanged.");
