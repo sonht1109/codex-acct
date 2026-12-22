@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { hookConfigured } from "./hooks.mjs";
+import { hasPtySupport } from "./pty.mjs";
 import { monitorStatus } from "./monitor.mjs";
 import {
   codexHome,
@@ -201,24 +202,14 @@ export function printDoctor(json) {
       : result("warn", "Live identity does not match a unique saved profile.");
   });
   check("hook", hookHealth);
-  check("pty", () => {
-    if (process.platform !== "linux") {
-      return result(
-        "warn",
-        "Interactive monitoring uses polling outside Linux.",
-      );
-    }
-    const script = spawnSync("script", ["--version"], {
-      encoding: "utf8",
-      timeout: 2000,
-    });
-    return script.stdout?.includes("util-linux")
+  check("pty", () =>
+    hasPtySupport()
       ? result("ok", "util-linux script available.")
       : result(
           "warn",
-          "No util-linux script. Interactive monitoring requires polling.",
-        );
-  });
+          "PTY monitoring requires script from util-linux on Linux. Use polling here.",
+        ),
+  );
   check("history", history);
   check("backups", () => {
     const count = backupPaths().length;
@@ -237,13 +228,18 @@ export function printDoctor(json) {
   check("monitor", () => {
     const leader = monitorStatus();
     if (!leader) return result("ok", "No shared monitor for the active login.");
-    const age = leader.checkedAt
-      ? `Last check ${Math.floor((Date.now() - leader.checkedAt) / 1000)}s ago.`
-      : "Checking usage.";
+    const now = Date.now();
+    const age = (at) => `${Math.max(0, Math.floor((now - at) / 1000))}s ago`;
+    const latest = leader.lastResult
+      ? `Last check ${age(leader.checkedAt)} (${leader.lastResult}).`
+      : "No completed check.";
+    const success = leader.lastSuccessAt
+      ? `Last success ${age(leader.lastSuccessAt)}.`
+      : "No successful check recorded.";
     return {
       ...result(
-        "ok",
-        `Leader PID ${leader.pid}, polling every ${leader.intervalMs / 1000}s. ${age}`,
+        leader.lastResult === "success" ? "ok" : "warn",
+        `Leader PID ${leader.pid}, polling every ${leader.intervalMs / 1000}s. ${latest} ${success}${leader.busy ? " Checking usage." : ""}`,
       ),
       ...leader,
     };

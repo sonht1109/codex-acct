@@ -29,13 +29,26 @@ and usage endpoint read its latest quota result. There is no daemon to install.
 - `--poll <seconds>` sets the interval used when that terminal leads. A
   follower adopts its own interval if it takes over. `--poll 0` opts that
   terminal out of periodic monitoring. Its startup and event checks remain
-  independent.
+  independent. PTY monitoring requires a terminal and the util-linux version
+  of `script` on Linux. Otherwise Codex launches directly. With `--poll 0` this leaves no
+  live monitoring, so the wrapper warns at startup.
 - If the leader exits or crashes, a remaining wrapper takes over. An expired
   check also allows takeover if the old leader stops responding. Monitoring
   ends when the last polling wrapper closes.
 
-Run `codex-acct doctor` or `codex-acct doctor --json` in another terminal to
-see the leader PID, interval and last check for the active login.
+Run `codex-acct doctor` in another terminal to see the leader PID, interval,
+latest quota result and last successful check. A failed check warns even
+while the leader is alive. In `doctor --json`, the monitor check includes
+`busy`, `lastResult` (`success`, `timeout`, `failed` or `null`), `checkedAt`
+and `lastSuccessAt`. Times are Unix milliseconds or `null` when unavailable.
+
+Run `codex-acct sessions` to identify wrappers blocking a login change in
+this Codex home. Match the PID in the switch error to the wrapper PID.
+The read-only `sessions --json` view returns an array with `pid`, `elapsedSec`,
+`role` and `blocksSwitch`. Roles are `leader`, `follower`, `off` (including
+`--poll 0` and `exec`) or `unknown` for older wrappers. Neither view prints
+prompts, conversation IDs or account details.
+
 The private `$CODEX_HOME/.codex-acct-monitor/` directory stores a snapshot
 with quota flags, window counters, timestamps and leader metadata. The
 filename is derived from the login identity and endpoint. No OAuth tokens,
@@ -156,7 +169,8 @@ codex-acct exec "fix failing tests"
 | ------------------------------------------------------------------- | ----------------------------------------------------- |
 | `codex-acct` / `tui [--offline]`                                    | Interactive status & switcher TUI                     |
 | `codex-acct status [--offline] [--json]`                            | Print account limits table (`list`, `ls`)             |
-| `codex-acct doctor [--json]`                                      | Check local setup without switching accounts          |
+| `codex-acct doctor [--json]`                                        | Check local setup without switching accounts          |
+| `codex-acct sessions [--json]`                                      | List wrapper PIDs, elapsed times and monitor roles    |
 | `codex-acct save <name>`                                            | Snapshot current `~/.codex/auth.json`                 |
 | `codex-acct add <name> [login args...]`                             | Stash current login, run `codex login`, save profile  |
 | `codex-acct use <name>`                                             | Switch active account (daemon-safe + token sync-back) |

@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { notifyAllLimited, runAutoSession, stripAnsi } from "./auto.mjs";
 import {
   execSessionId,
@@ -7,6 +8,7 @@ import {
   recoveryOptions,
 } from "./session.mjs";
 import { printDoctor } from "./doctor.mjs";
+import { sessionStatus } from "./monitor.mjs";
 import {
   activeForLaunch,
   addNewAccount,
@@ -24,6 +26,7 @@ import {
 import { runTui } from "./tui.mjs";
 import {
   collectSnapshots,
+  formatDuration,
   formatStatusCell,
   formatWindowCell,
   pad,
@@ -54,6 +57,7 @@ Usage:
                                   New interactive threads require the SessionStart hook.
   codex-acct session-start        Record the current UUID for auto (Codex hook only)
   codex-acct doctor [--json]      Check local setup and account state without switching
+  codex-acct sessions [--json]    List active wrappers and monitor roles for this home
   codex-acct exec [args...]       Run 'codex exec' with auto rate-limit failover
   codex-acct rm <name>            Delete a saved profile`);
 }
@@ -102,6 +106,22 @@ export function printStatusTable(snaps, asJson = false) {
   }
 }
 
+function printSessions(json) {
+  const sessions = sessionStatus();
+  if (json) console.log(JSON.stringify(sessions, null, 2));
+  else if (!sessions.length)
+    console.log("No active wrappers in this Codex home.");
+  else {
+    console.log("WRAPPER PID  ELAPSED   MONITOR    BLOCKS SWITCH");
+    for (const { pid, elapsedSec, role, blocksSwitch } of sessions) {
+      console.log(
+        `${pad(pid, 11)}  ${pad(formatDuration(elapsedSec), 8)}  ${pad(role, 9)}  ${blocksSwitch ? "yes" : "no"}`,
+      );
+    }
+  }
+  return 0;
+}
+
 function launchCodex(args) {
   const codexBin = findCodexBin();
   if (!codexBin) {
@@ -111,33 +131,31 @@ function launchCodex(args) {
   return res.status ?? 1;
 }
 
-function runCodexExecOnce(codexBin, execArgs) {
-  return new Promise((resolve) => {
-    const child = spawn(codexBin, ["exec", ...execArgs], {
-      stdio: ["inherit", "pipe", "pipe"],
-    });
-    const chunks = [];
-    const json = execArgs.includes("--json");
-    const headerStream = json ? process.stdout : process.stderr;
-    let header = "";
-    const onData = (buf, stream) => {
-      stream.write(buf);
-      if (stream === headerStream && header.length < 16384) {
-        header += buf.subarray(0, 16384 - header.length).toString("utf8");
-      }
-      chunks.push(buf.toString("utf8"));
-      if (chunks.length > 200) chunks.shift();
-    };
-    child.stdout.on("data", (buf) => onData(buf, process.stdout));
-    child.stderr.on("data", (buf) => onData(buf, process.stderr));
-    child.on("close", (code) => {
-      resolve({
-        code: code ?? 1,
-        tail: chunks.join(""),
-        sessionId: execSessionId(stripAnsi(header), json),
-      });
-    });
+async function runCodexExecOnce(codexBin, execArgs) {
+  const child = spawn(codexBin, ["exec", ...execArgs], {
+    stdio: ["inherit", "pipe", "pipe"],
   });
+  const chunks = [];
+  const json = execArgs.includes("--json");
+  const headerStream = json ? process.stdout : process.stderr;
+  let header = "";
+  const onData = (buf, stream) => {
+    stream.write(buf);
+    if (stream === headerStream && header.length < 16384) {
+      header += buf.subarray(0, 16384 - header.length).toString("utf8");
+    }
+    chunks.push(buf.toString("utf8"));
+    if (chunks.length > 200) chunks.shift();
+  };
+  child.stdout.on("data", (buf) => onData(buf, process.stdout));
+  child.stderr.on("data", (buf) => onData(buf, process.stderr));
+  // events.once rejects on child errors, including an asynchronous spawn failure.
+  const [code] = await once(child, "close");
+  return {
+    code: code ?? 1,
+    tail: chunks.join(""),
+    sessionId: execSessionId(stripAnsi(header), json),
+  };
 }
 
 async function runExecWithFailover(execArgs) {
@@ -239,6 +257,7 @@ export async function main(argv) {
 
   try {
     if (cmd === "doctor") return printDoctor(args.includes("--json"));
+    if (cmd === "sessions") return printSessions(args.includes("--json"));
 
     if (cmd === "session-start") {
       recordSessionStart();

@@ -8,6 +8,7 @@ import {
   isLocalSession,
   recoveryOptions,
 } from "./session.mjs";
+import { hasPtySupport } from "./pty.mjs";
 import { hookHealth } from "./doctor.mjs";
 import { createMonitor } from "./monitor.mjs";
 import {
@@ -52,11 +53,6 @@ export function stripAnsi(text) {
 
 function shellQuote(arg) {
   return `'${String(arg).replace(/'/g, `'\\''`)}'`;
-}
-
-function findScriptBin() {
-  const res = spawnSync("which", ["script"], { encoding: "utf8" });
-  return res.status === 0 ? res.stdout.trim() || null : null;
 }
 
 function whoLabel(meta) {
@@ -110,40 +106,63 @@ async function verifyActiveLimited(attempt, recentCleanText, urgent) {
   };
 }
 
-function stopChildGracefully(child) {
-  return new Promise((resolve) => {
-    if (child.exitCode !== null || child.signalCode !== null) {
-      resolve();
-      return;
-    }
-    const done = () => {
-      clearTimeout(killTimer);
-      resolve();
-    };
-    child.once("close", done);
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      done();
-      return;
-    }
-    const killTimer = setTimeout(() => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // Ignore already exited child.
-      }
-    }, 3500);
+// A failed shutdown must never be interpreted as a successful stop and
+// trigger an account switch. Node can throw, emit "error", or return false.
+function superviseChild(child) {
+  let killTimer;
+  let stopping = false;
+  let failure;
+  let rejectExit;
+  const exit = new Promise((resolve, reject) => {
+    rejectExit = reject;
+    child.once("close", (code) => (failure ? reject(failure) : resolve(code)));
+    child.on("error", (err) => {
+      if (stopping) failure ??= err;
+      else reject(err);
+    });
   });
+
+  function signal(name) {
+    if (child.exitCode !== null || child.signalCode !== null) return true;
+    try {
+      if (child.kill(name)) return true;
+      failure ??= new Error(
+        `Could not send ${name} to child PID ${child.pid}.`,
+      );
+    } catch (err) {
+      failure ??= err;
+    }
+    return false;
+  }
+
+  function forceStop() {
+    if (!signal("SIGKILL")) rejectExit(failure);
+  }
+
+  function stop() {
+    stopping = true;
+    if (signal("SIGTERM")) killTimer = setTimeout(forceStop, 3500);
+    else forceStop();
+  }
+
+  return { stop, exit: exit.finally(() => clearTimeout(killTimer)) };
 }
 
-function spawnInteractiveAttempt(
+async function spawnInteractiveAttempt(codexBin, codexArgs, options) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-acct-run-"));
+  try {
+    return await runAttempt(codexBin, codexArgs, options, tmpDir);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function runAttempt(
   codexBin,
   codexArgs,
   { pollIntervalMs, usePtyWrapper, attempt },
+  tmpDir,
 ) {
-  const scriptBin = usePtyWrapper ? findScriptBin() : null;
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-acct-run-"));
   fs.chmodSync(tmpDir, 0o700);
   const logPath = path.join(tmpDir, "session.log");
   fs.writeFileSync(logPath, "", { mode: 0o600 });
@@ -162,17 +181,14 @@ function spawnInteractiveAttempt(
   };
 
   let child;
-  if (scriptBin) {
+  if (usePtyWrapper) {
     const cmdStr = [codexBin, ...args].map(shellQuote).join(" ");
-    child = spawn(
-      scriptBin,
-      ["-q", "-e", "-f", "-c", cmdStr, logPath],
-      options,
-    );
+    child = spawn("script", ["-q", "-e", "-f", "-c", cmdStr, logPath], options);
   } else {
     child = spawn(codexBin, args, options);
   }
 
+  const supervised = superviseChild(child);
   let logOffset = 0;
   let recentText = "";
   let verifying = false;
@@ -203,7 +219,7 @@ function spawnInteractiveAttempt(
       if (verdict.confirmedByApi && !verdict.limited) warned = false;
       if (verdict.changed || verdict.limited) {
         limitTriggered = verdict;
-        await stopChildGracefully(child);
+        supervised.stop();
       }
     } catch (err) {
       if (!monitorError && !closed) {
@@ -215,7 +231,7 @@ function spawnInteractiveAttempt(
     }
   };
 
-  const logTimer = scriptBin
+  const logTimer = usePtyWrapper
     ? setInterval(() => {
         if (closed || limitTriggered) return;
         const { text, nextOffset } = readNewLogChunk(logPath, logOffset);
@@ -242,58 +258,49 @@ function spawnInteractiveAttempt(
         )
       : null;
 
-  return new Promise((resolve) => {
-    child.on("close", async (code) => {
-      closed = true;
-      if (logTimer) clearInterval(logTimer);
-      if (pollTimer) clearInterval(pollTimer);
+  let code;
+  try {
+    code = await supervised.exit;
+  } finally {
+    closed = true;
+    clearInterval(logTimer);
+    clearInterval(pollTimer);
+  }
 
-      if (scriptBin) {
-        const { text } = readNewLogChunk(logPath, logOffset);
-        if (text) {
-          recentText = (recentText + text).slice(-8192);
-          if (ENCRYPTED_CONTENT_RE.test(text)) encryptedContentHit = true;
-        }
-      }
-
-      // Catch limits that occurred right before Codex exited.
-      if (
-        !limitTriggered &&
-        !warned &&
-        ((code ?? 0) !== 0 || TRIGGER_LIMIT_RE.test(recentText))
-      ) {
-        const verdict = await verifyActiveLimited(
-          attempt,
-          recentText,
-          true,
-        ).catch(() => ({ limited: false }));
-        if (verdict.changed || (verdict.limited && sessionCount() === 1)) {
-          limitTriggered = verdict;
-        }
-      }
-
-      let sessionId = null;
-      try {
-        if (local && limitTriggered) {
-          sessionId = interactiveSessionId(sessionDir, codexArgs);
-        }
-      } catch {
-        // Missing attempt metadata must never select a different thread.
-      }
-      try {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-      } catch {
-        // Ignore temp cleanup errors.
-      }
-
-      resolve({
-        code: code ?? 1,
-        sessionId,
-        limitTriggered,
-        encryptedContentHit,
-      });
-    });
-  });
+  if (usePtyWrapper) {
+    const { text } = readNewLogChunk(logPath, logOffset);
+    if (text) {
+      recentText = (recentText + text).slice(-8192);
+      if (ENCRYPTED_CONTENT_RE.test(text)) encryptedContentHit = true;
+    }
+  }
+  // Catch limits that occurred right before Codex exited.
+  if (
+    !limitTriggered &&
+    !warned &&
+    ((code ?? 0) !== 0 || TRIGGER_LIMIT_RE.test(recentText))
+  ) {
+    const verdict = await verifyActiveLimited(attempt, recentText, true).catch(
+      () => ({ limited: false }),
+    );
+    if (verdict.changed || (verdict.limited && sessionCount() === 1)) {
+      limitTriggered = verdict;
+    }
+  }
+  let sessionId = null;
+  try {
+    if (local && limitTriggered) {
+      sessionId = interactiveSessionId(sessionDir, codexArgs);
+    }
+  } catch {
+    // Missing attempt metadata must never select a different thread.
+  }
+  return {
+    code: code ?? 1,
+    sessionId,
+    limitTriggered,
+    encryptedContentHit,
+  };
 }
 
 export function notifyAllLimited(
@@ -334,7 +341,7 @@ export function runAutoSession(options = {}) {
     } finally {
       await monitor.close();
     }
-  });
+  }, pollIntervalMs > 0);
 }
 
 async function runInteractive({
@@ -393,8 +400,14 @@ async function runInteractive({
     ? ["resume", "--last", ...initialArgs]
     : [...initialArgs];
   const usePtyWrapper =
-    Boolean(process.stdin.isTTY && process.stdout.isTTY) ||
-    process.env.CODEX_ACCT_FORCE_PTY === "1";
+    ((process.stdin.isTTY && process.stdout.isTTY) ||
+      process.env.CODEX_ACCT_FORCE_PTY === "1") &&
+    hasPtySupport();
+  if (!usePtyWrapper && !pollIntervalMs) {
+    console.error(
+      "[codex-acct] PTY monitoring unavailable and polling disabled (--poll 0). Live quota checks are off.",
+    );
+  }
 
   if (isLocalSession(currentArgs) && !explicitSessionId(currentArgs)) {
     const hook = hookHealth(initialArgs);

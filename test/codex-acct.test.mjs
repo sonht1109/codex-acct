@@ -9,15 +9,20 @@ import {
   interactiveSessionId,
   recoveryOptions,
 } from "../src/session.mjs";
-import { parseAuthMeta, sameAccountIdentity } from "../src/store.mjs";
+import {
+  atomicWriteBytes,
+  parseAuthMeta,
+  sameAccountIdentity,
+} from "../src/store.mjs";
 import { createMonitor } from "../src/monitor.mjs";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { pickBestAccount } from "../src/usage.mjs";
+import { fileURLToPath } from "node:url";
+import { pickBestAccount, USAGE_URL } from "../src/usage.mjs";
 
 const THREAD = "01920cb1-45c8-781a-8562-2cef5593a5f0";
 const OTHER = "01920cb1-45c8-781a-8562-2cef5593a5ff";
-const BIN = path.resolve(import.meta.dirname, "../bin/codex-acct.mjs");
+const BIN = fileURLToPath(new URL("../bin/codex-acct.mjs", import.meta.url));
 
 function makeJwt(payload) {
   const hdr = Buffer.from(JSON.stringify({ alg: "RS256" })).toString(
@@ -64,6 +69,10 @@ function makeEnv() {
   fs.mkdirSync(codexDir, { mode: 0o700 });
   const env = {
     ...process.env,
+    HOME: root,
+    TMPDIR: root,
+    PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`,
+    CODEX_ACCT_FORCE_PTY: "0",
     CODEX_HOME: codexDir,
     CODEX_ACCT_STORE: storeDir,
     CODEX_ACCT_SKIP_DAEMON: "1",
@@ -72,6 +81,12 @@ function makeEnv() {
     CODEX_ACCT_SESSION_DIR: "",
   };
   return { root, codexDir, storeDir, env };
+}
+
+// Node 20.0 cannot load an extensionless ES module directly.
+function fakeCodexPath(bin) {
+  fs.symlinkSync("codex.mjs", path.join(bin, "codex"));
+  return path.join(bin, "codex.mjs");
 }
 
 function runCli(args, env) {
@@ -281,6 +296,137 @@ test("identity requires workspace and member, ignoring stale active pointers and
   }
 });
 
+function wrapperFixture(t, executable) {
+  const fixture = makeEnv();
+  const { root, codexDir, env } = fixture;
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const bin = path.join(root, "bin");
+  fs.mkdirSync(bin);
+  env.PATH = `${bin}:${env.PATH}`;
+  fs.writeFileSync(path.join(bin, "codex"), executable, { mode: 0o755 });
+  fs.writeFileSync(
+    path.join(codexDir, "auth.json"),
+    makeAuthJson("private@biz.com", "private-team", "private-login"),
+  );
+  assert.equal(runCli(["save", "private-profile"], env).status, 0);
+  return { ...fixture, bin };
+}
+
+function assertCleanExit({ root, codexDir, storeDir }) {
+  for (const dir of [".codex-acct-locks", ".codex-acct-monitor"]) {
+    const folder = path.join(codexDir, dir);
+    if (fs.existsSync(folder)) assert.deepEqual(fs.readdirSync(folder), []);
+  }
+  assert.deepEqual(fs.readdirSync(path.join(storeDir, "locks")), []);
+  assert.equal(fs.existsSync(path.join(storeDir, "state.json")), false);
+  assert.equal(
+    fs.readdirSync(root).some((s) => s.startsWith("codex-acct-run-")),
+    false,
+  );
+}
+
+// Let Node exit naturally so a leaked poll/kill timer will fail the test.
+function runUntilIdle(args, env, setup = "") {
+  const cli = new URL("../src/cli.mjs", import.meta.url);
+  const program = `
+    import { main } from "${cli}";
+    ${setup}
+    process.exitCode = await main(${JSON.stringify(args)});
+  `;
+  return spawnSync(process.execPath, ["--input-type=module", "-e", program], {
+    env,
+    encoding: "utf8",
+    timeout: 3000,
+  });
+}
+
+test("missing executable after lookup releases the auto and exec sessions", (t) => {
+  // which succeeds, but the missing interpreter makes spawn emit ENOENT.
+  const fixture = wrapperFixture(t, "#!/missing/codex-interpreter\n");
+  const { env } = fixture;
+  for (const args of [["auto"], ["exec", "private prompt"]]) {
+    const res = runUntilIdle(args, env);
+    assert.equal(res.status, 1, res.stderr);
+    assert.match(res.stderr, /Error: spawn .*codex ENOENT/);
+    assert.doesNotMatch(res.stderr, /Unhandled|private prompt/);
+    assertCleanExit(fixture);
+  }
+});
+
+test("failed SIGTERM stops recovery and cleans up the child, timers and log", (t) => {
+  const fixture = wrapperFixture(t, "#!/bin/sh\nexec sleep 15\n");
+  const { env } = fixture;
+  const setup = `
+    import { ChildProcess } from "node:child_process";
+    const kill = ChildProcess.prototype.kill;
+    ChildProcess.prototype.kill = function (signal) {
+      if (signal === "SIGTERM") throw new Error("SIGTERM denied");
+      return kill.call(this, signal);
+    };
+    let calls = 0;
+    globalThis.fetch = async () => Response.json({rate_limit: {allowed: ++calls === 1}});
+  `;
+  const res = runUntilIdle(["auto", "--poll", "0.1"], env, setup);
+  assert.equal(res.status, 1, res.stderr);
+  assert.match(res.stderr, /Error: SIGTERM denied/);
+  assert.doesNotMatch(res.stderr, /ReferenceError|Usage monitor unavailable/);
+  assertCleanExit(fixture);
+});
+
+test("doctor and auto fall back to plain launch with missing or BSD script", (t) => {
+  const { env, bin } = wrapperFixture(t, '#!/bin/sh\necho "PLAIN $*"\n');
+  fs.symlinkSync("/usr/bin/which", path.join(bin, "which"));
+  env.PATH = bin;
+  env.CODEX_ACCT_FORCE_PTY = "1";
+  for (const bsd of [false, true]) {
+    if (bsd) {
+      fs.writeFileSync(
+        path.join(bin, "script"),
+        '#!/bin/sh\n[ "$1" = --version ] || exit 9\necho "BSD script"\n',
+        { mode: 0o755 },
+      );
+    }
+    const doctor = runCli(["doctor", "--json"], env);
+    assert.equal(doctor.status, 0, doctor.stdout);
+    const pty = JSON.parse(doctor.stdout).checks.find((c) => c.name === "pty");
+    assert.equal(pty.status, "warn");
+    for (const poll of ["0", "1"]) {
+      const res = runCli(["auto", "--poll", poll], env);
+      assert.equal(res.status, 0, res.stderr);
+      assert.match(res.stdout, /PLAIN --no-daemon/);
+      assert.equal(res.stderr.includes("polling disabled"), poll === "0");
+    }
+  }
+});
+
+test("sessions is read-only, ignores stale wrappers and identifies a legacy blocker", (t) => {
+  const { root, env, codexDir, storeDir } = makeEnv();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const locks = path.join(codexDir, ".codex-acct-locks");
+  assert.deepEqual(JSON.parse(runCli(["sessions", "--json"], env).stdout), []);
+  assert.equal(fs.existsSync(locks), false);
+  assert.equal(fs.existsSync(storeDir), false);
+  const blocker = path.join(locks, `run-${process.pid}-legacy`);
+  fs.mkdirSync(blocker, { recursive: true });
+  const start = new Date(Date.now() - 65000);
+  fs.utimesSync(blocker, start, start);
+  fs.mkdirSync(path.join(locks, "run-2147483647-stale"));
+  const entries = fs.readdirSync(locks);
+  const rows = JSON.parse(runCli(["sessions", "--json"], env).stdout);
+  assert.equal(rows.length, 1);
+  const [row] = rows;
+  assert.equal(row.pid, process.pid);
+  assert.equal(row.blocksSwitch, true);
+  assert.equal(row.role, "unknown");
+  assert.ok(row.elapsedSec >= 65);
+  assert.deepEqual(fs.readdirSync(locks), entries);
+  assert.equal(fs.existsSync(storeDir), false);
+  const blocked = runCli(["add", "other"], env);
+  assert.equal(blocked.status, 1);
+  assert.ok(blocked.stderr.includes(`pid ${row.pid}`));
+  assert.match(blocked.stderr, /codex-acct sessions/);
+});
+
 test("doctor reports local health without exposing credentials or changing state", async () => {
   const { root, codexDir, storeDir, env } = makeEnv();
   try {
@@ -390,7 +536,7 @@ test("add preserves history on login failure and success", async () => {
   try {
     const fakeBin = path.join(root, "bin");
     fs.mkdirSync(fakeBin);
-    const fakeCodex = path.join(fakeBin, "codex");
+    const fakeCodex = fakeCodexPath(fakeBin);
     fs.writeFileSync(
       fakeCodex,
       `#!/usr/bin/env node
@@ -559,7 +705,7 @@ test("exec resumes only the reported UUID and preserves history", async () => {
   try {
     const fakeBin = path.join(root, "bin");
     fs.mkdirSync(fakeBin);
-    const fakeCodex = path.join(fakeBin, "codex");
+    const fakeCodex = fakeCodexPath(fakeBin);
     fs.writeFileSync(
       fakeCodex,
       `#!/usr/bin/env node
@@ -649,6 +795,71 @@ async function waitFor(check, description) {
   }
 }
 
+test("doctor distinguishes a timeout from a dead leader and reports recovery", async (t) => {
+  const { codexDir, env } = wrapperFixture(t, "#!/bin/sh\necho --no-daemon\n");
+  const previousHome = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = codexDir;
+  env.CODEX_ACCT_USAGE_URL = USAGE_URL; // Match the in-process monitor's cache key.
+  const meta = parseAuthMeta(path.join(codexDir, "auth.json"));
+  const monitor = createMonitor(1);
+  let calls = 0;
+  let resume;
+  t.mock.method(globalThis, "fetch", async () => {
+    calls++;
+    if (calls === 2) throw new DOMException("private-error", "TimeoutError");
+    if (calls === 3)
+      await new Promise((resolve) => {
+        resume = resolve;
+      });
+    return Response.json({ rate_limit: { allowed: true } });
+  });
+  function report(status, outcome) {
+    const json = runCli(["doctor", "--json"], env);
+    const text = runCli(["doctor"], env);
+    assert.equal(json.status, 0, json.stderr);
+    assert.equal(text.status, 0, text.stderr);
+    assert.doesNotMatch(json.stdout + text.stdout, /private-|private@/);
+    const check = JSON.parse(json.stdout).checks.find(
+      (c) => c.name === "monitor",
+    );
+    assert.equal(check.status, status);
+    assert.equal(check.pid, process.pid);
+    assert.equal(check.lastResult, outcome);
+    assert.ok(
+      text.stdout.includes(`[${status.toUpperCase()}] monitor`),
+      text.stdout,
+    );
+    assert.ok(text.stdout.includes(`(${outcome}). Last success`), text.stdout);
+    return check;
+  }
+  try {
+    await monitor.read(meta);
+    const first = report("ok", "success");
+    assert.ok(first.checkedAt > 0);
+    assert.equal(first.lastSuccessAt, first.checkedAt);
+    await monitor.read(meta);
+    const failed = report("warn", "timeout");
+    assert.ok(failed.checkedAt > first.checkedAt);
+    assert.equal(failed.lastSuccessAt, first.checkedAt);
+    const pending = monitor.read(meta);
+    await waitFor(() => resume, "recovery request");
+    const busy = report("warn", "timeout");
+    assert.equal(busy.busy, true);
+    assert.equal(busy.lastSuccessAt, first.checkedAt);
+    resume();
+    await pending;
+    const recovered = report("ok", "success");
+    assert.ok(recovered.checkedAt > failed.checkedAt);
+    assert.equal(recovered.lastSuccessAt, recovered.checkedAt);
+    assert.equal(calls, 3);
+  } finally {
+    resume?.();
+    await monitor.close();
+    if (previousHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previousHome;
+  }
+});
+
 test("a late usage response cannot overwrite a new leader and followers request one refresh", async (t) => {
   const { root, codexDir } = makeEnv();
   const previousHome = process.env.CODEX_HOME;
@@ -706,6 +917,135 @@ test("a late usage response cannot overwrite a new leader and followers request 
   }
 });
 
+function openTerminal(shared, root, index, poll) {
+  const marker = path.join(root, "child-" + index);
+  const child = spawn(
+    process.execPath,
+    [
+      BIN,
+      "auto",
+      "--poll",
+      String(poll),
+      "--",
+      "resume",
+      THREAD,
+      "private-prompt",
+    ],
+    {
+      env: { ...shared, CHILD_MARKER: marker },
+      stdio: ["ignore", "ignore", "pipe"],
+    },
+  );
+  const record = { child, marker, stderr: "" };
+  record.done = new Promise((resolve) => child.once("close", resolve));
+  child.stderr.on("data", (buf) => (record.stderr += buf));
+  return record;
+}
+
+test("a live stalled leader loses its lease to one polling follower at that terminal's interval", async (t) => {
+  const { root, codexDir, env } = wrapperFixture(
+    t,
+    `#!/bin/sh
+echo running > "$CHILD_MARKER"
+while test -f "$CHILD_MARKER"; do sleep 0.05; done
+`,
+  );
+  let calls = 0;
+  let release;
+  const { server, url } = await startMockUsageServer(async () => {
+    const n = ++calls;
+    if (n === 3)
+      await new Promise((resolve) => {
+        release = resolve;
+      });
+    return { rate_limit: { primary_window: { used_percent: n } } };
+  });
+  env.CODEX_ACCT_USAGE_URL = url;
+  const dir = path.join(codexDir, ".codex-acct-monitor");
+  const children = [];
+  async function open(poll) {
+    const record = openTerminal(env, root, children.length, poll);
+    children.push(record);
+    await waitFor(() => fs.existsSync(record.marker), "wrapped child");
+    return record.child.pid;
+  }
+  function sessions() {
+    const result = runCli(["sessions", "--json"], env);
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stdout, /private-|private@|01920cb1|http:/);
+    return JSON.parse(result.stdout);
+  }
+  try {
+    assert.deepEqual(sessions(), []);
+    const off = await open(0);
+    assert.equal(fs.existsSync(dir), false);
+    const old = await open(60);
+    const followers = new Map([
+      [await open(1), 1000],
+      [await open(2), 2000],
+    ]);
+    const file = path.join(
+      dir,
+      fs.readdirSync(dir).find((s) => s.endsWith(".json")),
+    );
+    const read = () => JSON.parse(fs.readFileSync(file));
+    const update = (fields) =>
+      atomicWriteBytes(
+        file,
+        Buffer.from(JSON.stringify({ ...read(), ...fields })),
+      );
+    const before = fs.readFileSync(file);
+    const rows = sessions();
+    assert.equal(rows.length, 4);
+    for (const row of rows) {
+      assert.ok(Number.isInteger(row.elapsedSec) && row.elapsedSec >= 0);
+      assert.equal(row.blocksSwitch, true);
+      assert.equal(
+        row.role,
+        row.pid === old ? "leader" : row.pid === off ? "off" : "follower",
+      );
+    }
+    const text = runCli(["sessions"], env).stdout;
+    assert.match(text, new RegExp(`${old} +\\S+ +leader +yes`));
+    assert.doesNotMatch(text, /private-|private@|01920cb1|http:/);
+    assert.deepEqual(fs.readFileSync(file), before);
+    assert.equal(calls, 2); // Independent --poll 0 startup plus the leader.
+    assert.equal(read().pid, old);
+
+    // Stall a real request, then expire its lease without waiting ten seconds.
+    update({ refresh: true });
+    await waitFor(() => release, "stalled leader request");
+    assert.equal(read().busy, true);
+    update({ expiresAt: 0 });
+    await waitFor(() => read().usage?.primary?.usedPercent === 4, "takeover");
+    const next = read();
+    assert.ok(followers.has(next.pid));
+    assert.equal(next.intervalMs, followers.get(next.pid));
+    assert.equal(next.nextAt - next.checkedAt, next.intervalMs);
+    assert.equal(children[1].child.exitCode, null);
+    release();
+    await waitFor(
+      () => read().usage?.primary?.usedPercent === 5,
+      "successor's next check",
+    );
+    assert.equal(read().owner, next.owner);
+    assert.ok(read().checkedAt >= next.nextAt);
+    assert.equal(calls, 5);
+    assert.deepEqual(
+      sessions()
+        .filter((row) => row.role === "leader")
+        .map((row) => row.pid),
+      [next.pid],
+    );
+  } finally {
+    release?.();
+    for (const { marker } of children) fs.rmSync(marker, { force: true });
+    await Promise.all(children.map(({ done }) => done));
+    server.close();
+  }
+  assert.deepEqual(sessions(), []);
+});
+
 test("three auto terminals share polling and replace a crashed or exited leader", async () => {
   const { root, env, codexDir } = makeEnv();
   const requests = [];
@@ -742,7 +1082,7 @@ test("three auto terminals share polling and replace a crashed or exited leader"
     const bin = path.join(root, "bin");
     fs.mkdirSync(bin);
     fs.writeFileSync(
-      path.join(bin, "codex"),
+      fakeCodexPath(bin),
       `#!/usr/bin/env node
 import fs from "node:fs";
 if (process.argv.includes("--help")) {
@@ -764,17 +1104,7 @@ if (process.argv.includes("--help")) {
       PATH: `${bin}:${env.PATH}`,
       CODEX_ACCT_USAGE_URL: url,
     };
-    for (let i = 0; i < 3; i++) {
-      const marker = path.join(root, "child-" + i);
-      const child = spawn(process.execPath, [BIN, "auto", "--poll", "1"], {
-        env: { ...shared, CHILD_MARKER: marker },
-        stdio: ["ignore", "ignore", "pipe"],
-      });
-      const record = { child, marker, stderr: "" };
-      record.done = new Promise((resolve) => child.once("close", resolve));
-      child.stderr.on("data", (buf) => (record.stderr += buf));
-      children.push(record);
-    }
+    for (let i = 0; i < 3; i++) children.push(openTerminal(shared, root, i, 1));
     await waitFor(
       () => children.every(({ marker }) => fs.existsSync(marker)),
       "three live terminals",
@@ -837,12 +1167,12 @@ if (process.argv.includes("--help")) {
 });
 
 function startMockUsageServer(usageByAccount) {
-  return new Promise((resolve) => {
-    const server = http.createServer((req, res) => {
+  return new Promise((resolve, reject) => {
+    const server = http.createServer(async (req, res) => {
       const acctId = req.headers["chatgpt-account-id"] || "";
       const selected =
         typeof usageByAccount === "function"
-          ? usageByAccount(req)
+          ? await usageByAccount(req)
           : usageByAccount[acctId];
       const payload = selected || {
         plan_type: "enterprise",
@@ -860,6 +1190,7 @@ function startMockUsageServer(usageByAccount) {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(payload));
     });
+    server.once("error", reject);
     server.listen(0, "127.0.0.1", () => {
       const { port } = server.address();
       resolve({ server, url: `http://127.0.0.1:${port}/usage` });
@@ -882,7 +1213,7 @@ test("auto never guesses or forks when the hook is missing or resume fails", asy
     fs.mkdirSync(fakeBin);
     const calls = path.join(root, "calls");
     fs.writeFileSync(
-      path.join(fakeBin, "codex"),
+      fakeCodexPath(fakeBin),
       `#!/usr/bin/env node
 import fs from "node:fs";
 fs.appendFileSync(process.env.CALLS, JSON.stringify(process.argv.slice(2)) + "\\n");
@@ -982,7 +1313,7 @@ test("auto interactive session fails over mid-session when usage API confirms li
   try {
     const fakeBin = path.join(root, "bin");
     fs.mkdirSync(fakeBin);
-    const fakeCodex = path.join(fakeBin, "codex");
+    const fakeCodex = fakeCodexPath(fakeBin);
     fs.writeFileSync(
       fakeCodex,
       `#!/usr/bin/env node
@@ -1098,7 +1429,7 @@ test("auto stops cleanly when the last usable seat hits its limit mid-session", 
   try {
     const fakeBin = path.join(root, "bin");
     fs.mkdirSync(fakeBin);
-    const fakeCodex = path.join(fakeBin, "codex");
+    const fakeCodex = fakeCodexPath(fakeBin);
     fs.writeFileSync(
       fakeCodex,
       `#!/usr/bin/env node
@@ -1147,7 +1478,7 @@ test("another terminal cannot change a shared login while a wrapped child is run
     const fakeBin = path.join(root, "bin");
     fs.mkdirSync(fakeBin);
     fs.writeFileSync(
-      path.join(fakeBin, "codex"),
+      fakeCodexPath(fakeBin),
       `#!/usr/bin/env node
 import { spawnSync } from "node:child_process";
 for (const args of [["use", "seat1"], ["add", "new"], ["next", "--offline"]]) {
@@ -1207,7 +1538,7 @@ test("an external login change stops recovery and never overwrites the new login
     fs.writeFileSync(live, original);
     assert.equal(runCli(["save", "a"], env).status, 0);
     fs.writeFileSync(
-      path.join(fakeBin, "codex"),
+      fakeCodexPath(fakeBin),
       `#!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
@@ -1271,7 +1602,7 @@ test("auto session ignores false-positive 'rate limit' text when account is heal
   try {
     const fakeBin = path.join(root, "bin");
     fs.mkdirSync(fakeBin);
-    const fakeCodex = path.join(fakeBin, "codex");
+    const fakeCodex = fakeCodexPath(fakeBin);
     fs.writeFileSync(
       fakeCodex,
       `#!/usr/bin/env node
@@ -1342,7 +1673,7 @@ test("auto stays sticky on active healthy account instead of switching to lower-
   try {
     const fakeBin = path.join(root, "bin");
     fs.mkdirSync(fakeBin);
-    const fakeCodex = path.join(fakeBin, "codex");
+    const fakeCodex = fakeCodexPath(fakeBin);
     fs.writeFileSync(
       fakeCodex,
       `#!/usr/bin/env node
@@ -1414,7 +1745,7 @@ test("auto stops cleanly and notifies earliest reset when all accounts are limit
   try {
     const fakeBin = path.join(root, "bin");
     fs.mkdirSync(fakeBin);
-    const fakeCodex = path.join(fakeBin, "codex");
+    const fakeCodex = fakeCodexPath(fakeBin);
     fs.writeFileSync(
       fakeCodex,
       "#!/usr/bin/env node\nconsole.log('SHOULD_NOT_RUN');\n",

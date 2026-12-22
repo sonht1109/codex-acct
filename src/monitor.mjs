@@ -7,6 +7,7 @@ import {
   codexHome,
   isPidAlive,
   liveAuthPath,
+  liveSessions,
   parseAuthMeta,
   readJsonSafe,
   sameAccountIdentity,
@@ -58,6 +59,25 @@ function quota(usage) {
   };
 }
 
+// Keep the previous outcome visible during a refresh, including a takeover.
+// Older snapshots have only checkedAt and usage.
+function lastCheck(state) {
+  if (!Number.isFinite(state?.checkedAt)) {
+    return { checkedAt: null, lastResult: null, lastSuccessAt: null };
+  }
+  const { checkedAt } = state;
+  if (state.lastResult === "success" || state.usage?.ok === true) {
+    return { checkedAt, lastResult: "success", lastSuccessAt: checkedAt };
+  }
+  return {
+    checkedAt,
+    lastResult: state.lastResult === "timeout" ? "timeout" : "failed",
+    lastSuccessAt: Number.isFinite(state.lastSuccessAt)
+      ? state.lastSuccessAt
+      : null,
+  };
+}
+
 export function monitorStatus() {
   const meta = parseAuthMeta(liveAuthPath());
   if (!meta.accountId) return null;
@@ -66,8 +86,32 @@ export function monitorStatus() {
   return {
     pid: state.pid,
     intervalMs: state.intervalMs,
-    checkedAt: state.checkedAt,
+    busy: Boolean(state.busy),
+    ...lastCheck(state),
   };
+}
+
+// Sessions span all usage endpoints in this home. Inspect leases by PID
+// without loading a login or printing snapshot names or marker contents.
+export function sessionStatus() {
+  const sessions = liveSessions();
+  if (!sessions.length) return [];
+  const leaders = new Set();
+  const dir = directory();
+  if (fs.existsSync(dir)) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isFile() || !/^[a-f0-9]{64}\.json$/.test(entry.name)) continue;
+      const state = readJsonSafe(path.join(dir, entry.name));
+      if (current(state, Date.now())) leaders.add(state.pid);
+    }
+  }
+  return sessions.map(({ pid, elapsedSec, mode }) => {
+    let role = "unknown";
+    if (mode === "off") role = "off";
+    else if (leaders.has(pid)) role = "leader";
+    else if (mode === "poll") role = "follower";
+    return { pid, elapsedSec, role, blocksSwitch: pid !== process.pid };
+  });
 }
 
 // The first caller claims a short lease. The network round trip never holds
@@ -141,6 +185,7 @@ export function createMonitor(intervalMs) {
           startedAt: start,
           expiresAt: start + GRACE_MS,
           busy: true,
+          ...lastCheck(latest),
         };
         write(file, claim);
         ownedFile = file;
@@ -151,7 +196,8 @@ export function createMonitor(intervalMs) {
         continue;
       }
 
-      const usage = quota(await fetchUsage(meta));
+      const response = await fetchUsage(meta);
+      const usage = quota(response);
       return locked(() => {
         if (closed || readJsonSafe(file)?.owner !== owner) return UNKNOWN;
         if (!sameAccountIdentity(meta, parseAuthMeta(liveAuthPath()))) {
@@ -164,6 +210,12 @@ export function createMonitor(intervalMs) {
           ...ticket,
           busy: false,
           checkedAt,
+          lastResult: usage.ok
+            ? "success"
+            : response.error === "Timeout"
+              ? "timeout"
+              : "failed",
+          lastSuccessAt: usage.ok ? checkedAt : ticket.lastSuccessAt,
           nextAt,
           expiresAt: nextAt + GRACE_MS,
           usage,

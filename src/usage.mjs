@@ -92,15 +92,17 @@ export async function fetchUsage(meta, timeoutMs = REQUEST_TIMEOUT_MS) {
     headers["ChatGPT-Account-Id"] = meta.accountId;
   }
 
+  const signal = AbortSignal.timeout(timeoutMs);
   let res;
   try {
     res = await fetch(USAGE_URL, {
       method: "GET",
       headers,
-      signal: AbortSignal.timeout(timeoutMs),
+      signal,
     });
   } catch (err) {
-    const label = err && err.name === "TimeoutError" ? "Timeout" : "Net error";
+    const label =
+      signal.aborted || err?.name === "TimeoutError" ? "Timeout" : "Net error";
     return { ok: false, error: label };
   }
 
@@ -119,7 +121,10 @@ export async function fetchUsage(meta, timeoutMs = REQUEST_TIMEOUT_MS) {
   try {
     body = await res.json();
   } catch {
-    return { ok: false, error: "Invalid JSON response" };
+    return {
+      ok: false,
+      error: signal.aborted ? "Timeout" : "Invalid JSON response",
+    };
   }
   if (!body || typeof body !== "object") {
     return { ok: false, error: "Unexpected usage payload" };

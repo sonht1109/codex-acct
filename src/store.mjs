@@ -68,9 +68,9 @@ export function isPidAlive(pid) {
 
 // The directory name publishes its owner atomically. A stale marker can be
 // removed without accidentally removing a new owner's lock.
-function registerOwner(root, kind) {
+function registerOwner(root, kind, tag = "") {
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-  const dir = fs.mkdtempSync(path.join(root, `${kind}-${process.pid}-`));
+  const dir = fs.mkdtempSync(path.join(root, `${kind}-${process.pid}-${tag}`));
   return () => fs.rmdirSync(dir);
 }
 
@@ -95,13 +95,32 @@ function homeLocks() {
   return path.join(codexHome(), ".codex-acct-locks");
 }
 
-export function sessionCount() {
+// Unlike otherOwner, diagnostics never remove stale markers. Keep the
+// run-PID- prefix understood by wrappers already using this home.
+export function liveSessions() {
   const root = homeLocks();
-  if (!fs.existsSync(root)) return 0;
-  return fs.readdirSync(root).filter((name) => {
-    const match = /^run-(\d+)-/.exec(name);
-    return match && isPidAlive(Number(match[1]));
-  }).length;
+  if (!fs.existsSync(root)) return [];
+  const sessions = [];
+  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+    const match = /^run-(\d+)-(?:(poll|off)-)?/.exec(entry.name);
+    if (!entry.isDirectory() || !match) continue;
+    const pid = Number(match[1]);
+    if (!isPidAlive(pid)) continue;
+    const stat = fs.statSync(path.join(root, entry.name), {
+      throwIfNoEntry: false,
+    });
+    if (!stat) continue; // Wrapper closed during inspection.
+    const elapsedSec = Math.max(
+      0,
+      Math.floor((Date.now() - stat.mtimeMs) / 1000),
+    );
+    sessions.push({ pid, elapsedSec, mode: match[2] });
+  }
+  return sessions;
+}
+
+export function sessionCount() {
+  return liveSessions().length;
 }
 
 export async function withStoreLock(fn) {
@@ -135,8 +154,10 @@ export async function withWriterLock(roots, fn) {
   }
 }
 
-export async function withSession(fn) {
-  const release = await withStoreLock(() => registerOwner(homeLocks(), "run"));
+export async function withSession(fn, polling = false) {
+  const release = await withStoreLock(() =>
+    registerOwner(homeLocks(), "run", polling ? "poll-" : "off-"),
+  );
   try {
     return await fn();
   } finally {
@@ -149,7 +170,7 @@ function requireIdleHome() {
   const pid = otherOwner(homeLocks(), "run");
   if (pid) {
     throw new Error(
-      `Another codex-acct session (pid ${pid}) is using this Codex home. Close it before changing accounts.`,
+      `Another codex-acct session (pid ${pid}) is using this Codex home. Run 'codex-acct sessions' to see active wrappers. Close them before changing accounts.`,
     );
   }
 }

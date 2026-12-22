@@ -1,0 +1,28 @@
+name: Tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["20.0.0", "20.x", "22.x", "24.x"]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Smoke test the minimum Node version
+        if: matrix.node == '20.0.0'
+        run: |
+          export HOME="$(mktemp -d)"
+          node bin/codex-acct.mjs --help
+          node bin/codex-acct.mjs sessions --json | grep -Fx '[]'
+          test ! -e "$HOME/.codex"
+      - run: npm test
