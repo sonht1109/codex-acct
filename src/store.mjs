@@ -1,9 +1,11 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { onStopSignal } from "./signals.mjs";
 
 export function codexHome() {
   const raw = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
@@ -127,7 +129,26 @@ export function sessionCount() {
 export async function withStoreLock(fn) {
   ensureStore();
   // Different stores may use one live login, and vice versa.
-  return withWriterLock([homeLocks(), path.join(storeDir(), "locks")], fn);
+  return withWriterLock([homeLocks(), path.join(storeDir(), "locks")], () => {
+    recoverStash();
+    return fn();
+  });
+}
+
+function stashPath() {
+  return path.join(homeLocks(), "stash-auth.json");
+}
+
+// addNewAccount holds the writer lock while its stash exists. A stash found
+// under a new lock is from a process that was killed during the login.
+function recoverStash() {
+  const stash = stashPath();
+  if (!fs.existsSync(stash)) return;
+  if (!fs.existsSync(liveAuthPath())) {
+    atomicCopySecret(stash, liveAuthPath());
+    console.error("[codex-acct] Restored the login from an interrupted 'add'.");
+  }
+  fs.unlinkSync(stash);
 }
 
 export async function withWriterLock(roots, fn) {
@@ -555,7 +576,7 @@ export function switchTo(targetName, expected, { allowParked = false } = {}) {
   return targetMeta;
 }
 
-export function addNewAccount(name, extraLoginArgs = []) {
+export async function addNewAccount(name, extraLoginArgs = []) {
   validateName(name);
   requireIdleHome();
   if (fs.existsSync(profileAuthPath(name))) {
@@ -569,27 +590,30 @@ export function addNewAccount(name, extraLoginArgs = []) {
   }
 
   const live = liveAuthPath();
+  const stash = stashPath();
   const wasRunning = daemonIsRunning();
-  let stashPath = null;
 
   if (wasRunning && !daemonCmd("stop")) {
     throw new Error("Could not stop the Codex daemon. Login unchanged.");
   }
+  let child;
+  let interrupted = false;
+  const removeHandlers = onStopSignal((signal) => {
+    interrupted = true;
+    child?.kill(signal);
+  });
   try {
     if (fs.existsSync(live)) {
       syncLiveBack();
-      stashPath = path.join(
-        storeDir(),
-        `.stash-auth-${process.pid}-${Date.now()}`,
-      );
-      atomicCopySecret(live, stashPath);
+      atomicCopySecret(live, stash);
       fs.unlinkSync(live);
     }
 
-    const res = spawnSync(codexBin, ["login", ...extraLoginArgs], {
+    child = spawn(codexBin, ["login", ...extraLoginArgs], {
       stdio: "inherit",
     });
-    if (res.status !== 0 || !fs.existsSync(live)) {
+    const [code] = await once(child, "close");
+    if (code !== 0 || interrupted || !fs.existsSync(live)) {
       throw new Error("Login did not complete. Restored previous account.");
     }
 
@@ -603,19 +627,13 @@ export function addNewAccount(name, extraLoginArgs = []) {
     clearCooldown(name);
     return meta;
   } catch (err) {
-    if (stashPath && fs.existsSync(stashPath)) {
-      atomicCopySecret(stashPath, live);
-    }
+    if (fs.existsSync(stash)) atomicCopySecret(stash, live);
     throw err;
   } finally {
-    if (stashPath && fs.existsSync(stashPath)) {
-      try {
-        fs.unlinkSync(stashPath);
-      } catch {
-        // Ignore.
-      }
-    }
+    // Keep the stash for the next run if the restore failed.
+    if (fs.existsSync(live)) fs.rmSync(stash, { force: true });
     if (wasRunning) daemonCmd("start");
+    removeHandlers();
   }
 }
 

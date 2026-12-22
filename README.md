@@ -194,7 +194,7 @@ if (( $+commands[codex-acct] )); then
     saved=("${(@)saved:#*/_unsaved_*/auth.json}")
     (( ${#saved} == 0 )) && { command codex "$@"; return; }
     case "${1:-}" in
-      login|logout|mcp|plugin|app-server|remote-control|completion|update|doctor|sandbox|debug|migrate-rollouts|migrate-nfs-db|features|help|-h|--help|-V|--version)
+      login|logout|mcp|plugin|app-server|exec-server|remote-control|completion|update|doctor|sandbox|debug|agents|review|queue|archive|unarchive|delete|migrate-rollouts|migrate-nfs-db|features|help|-h|--help|-V|--version)
         command codex "$@" ;;
       exec|e) shift; codex-acct exec "$@" ;;
       *) codex-acct auto -- "$@" ;;
@@ -264,7 +264,7 @@ as it finds it and cannot reconstruct previously overwritten ownership.
 - **Shared recovery** applies when several `auto` sessions are active. When the usage API confirms the limit and another account has verified quota, all sessions stop, one session changes the login, and each terminal resumes its own chat. Only a chat that shows a limit message gets the continuation prompt. An `exec` session, a `--poll 0` session, a session from an older version, or a chat that cannot be identified blocks the switch. The message shows the PIDs to close or restart.
 - **Single-session recovery** applies when only one wrapped session is active. On a confirmed limit the wrapper stops the child, marks the profile in cooldown and checks for a healthy fallback. With a verified session ID it requests a native resume on that profile. Use `--no-prompt` to omit the continuation prompt.
 - **Limit detection** covers usage limits and exhausted workspace credits. After a failed `exec`, a limit message triggers a fresh quota check. Only a confirmed limit starts a cooldown. If the check fails or quota is still available, `exec` keeps the login and returns the original exit code.
-- **Unavailable quota** includes empty usage responses. At startup, `auto` keeps the current login through temporary outages unless it is expired, rejected or on cooldown. Automatic switches require a verified quota reading for the destination profile.
+- **Unavailable quota** includes empty usage responses. At startup, `auto` keeps the current login through temporary outages unless it is expired, rejected or on cooldown. During a session, limit text on the screen never causes a switch while quota is unavailable. Automatic switches require a verified quota reading for the destination profile.
 - **Limitation: no automatic token renewal for inactive accounts.** Codex renews only the token of the active account. After the saved token of an inactive account expires, its quota check fails and automatic switches skip it. To renew it, close all wrapped sessions, run `codex-acct use <name>`, then `command codex exec --skip-git-repo-check "hi"`, then `codex-acct save <name>`. If Codex asks you to sign in again, run `codex login` after `codex-acct use <name>`, then save. `codex login` revokes the login that is active at that time, so select the correct account first.
 - **All accounts limited:** Stops cleanly (exit code 0), rings terminal bell (and `notify-send` if available), and prints the earliest reset time. It does not wait or loop.
 - **Enterprise privacy:** Keep all seats within the same Enterprise org, and avoid running two different accounts concurrently in the same `~/.codex` folder.

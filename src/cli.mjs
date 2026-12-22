@@ -44,6 +44,14 @@ const RATE_LIMIT_RE =
   /rate[\s_-]?limit|usage[\s_-]?limit|too many requests|\b429\b|quota exceeded|limit reached|credit.*exhaust|out of credits|credit limit|add credits|credits? depleted|request a limit increase/i;
 const ENCRYPTED_CONTENT_RE = /invalid_encrypted_content/i;
 
+// After --, the arguments are a prompt or belong to Codex.
+function wantsHelp(args) {
+  const end = args.indexOf("--");
+  return (end < 0 ? args : args.slice(0, end)).some(
+    (arg) => arg === "-h" || arg === "--help",
+  );
+}
+
 function printHelp() {
   console.log(`codex-acct - Lightweight Codex CLI multi-account switcher and TUI
 
@@ -297,7 +305,7 @@ function whoLabel(meta) {
 
 export async function main(argv) {
   const args = [...argv];
-  if (args.includes("-h") || args.includes("--help")) {
+  if (args[0] !== "exec" && wantsHelp(args)) {
     printHelp();
     return 0;
   }
@@ -392,6 +400,7 @@ export async function main(argv) {
       const sepIdx = args.indexOf("--");
       const ownArgs = sepIdx >= 0 ? args.slice(0, sepIdx) : args;
       const passArgs = sepIdx >= 0 ? args.slice(sepIdx + 1) : [];
+      if (wantsHelp(passArgs)) return launchCodex(passArgs);
 
       const resumeArgs = takeResumeArgs(ownArgs);
       let noPrompt = false;
@@ -433,6 +442,7 @@ export async function main(argv) {
 
     if (cmd === "exec") {
       const extra = args[0] === "--" ? args.slice(1) : args;
+      if (wantsHelp(args)) return launchCodex(["exec", ...extra]);
       return await withSession(() => runExecWithFailover(extra));
     }
 

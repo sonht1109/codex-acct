@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -20,9 +21,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
   fetchUsage,
+  formatStatusCell,
   isUsageLimited,
   pickBestAccount,
   USAGE_URL,
+  usageResetSeconds,
 } from "../src/usage.mjs";
 
 const THREAD = "01920cb1-45c8-781a-8562-2cef5593a5f0";
@@ -410,6 +413,19 @@ test("auto and run resume by UUID or latest and preserve Codex arguments", (t) =
     if (expected.includes(THREAD))
       assert.doesNotMatch(res.stderr, /SessionStart/);
   }
+  for (const [args, expected] of [
+    [
+      ["exec", "--help"],
+      ["exec", "--help"],
+    ],
+    [
+      ["auto", "--", "resume", "-h"],
+      ["resume", "-h"],
+    ],
+  ]) {
+    assert.deepEqual(runCli(args, env).stdout.trim().split("\n"), expected);
+  }
+  assert.match(runCli(["auto", "--help"], env).stdout, /^codex-acct - /);
 });
 
 test("next validates the resume target before switching profiles", (t) => {
@@ -532,6 +548,55 @@ test("failed SIGTERM stops recovery and cleans up the child, timers and log", (t
   assert.match(res.stderr, /Error: SIGTERM denied/);
   assert.doesNotMatch(res.stderr, /ReferenceError|Usage monitor unavailable/);
   assertCleanExit(fixture);
+});
+
+async function waitForFile(file) {
+  for (let i = 0; i < 100; i++) {
+    if (fs.existsSync(file) && fs.readFileSync(file, "utf8").trim()) return;
+    await delay(50);
+  }
+  assert.fail(`${file} was not written`);
+}
+
+// Linux only. An orphan that has ended can stay as a zombie process.
+function isRunning(pid) {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    return !/\) [ZX] /.test(stat);
+  } catch {
+    return false;
+  }
+}
+
+test("a stop signal ends the child and removes this log and logs of dead wrappers", async (t) => {
+  const fixture = wrapperFixture(
+    t,
+    '#!/bin/sh\necho "PRIVATE"\necho $$ > "$PID_FILE"\nexec sleep 15\n',
+  );
+  const { root, env } = fixture;
+  const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+  for (const [signal, status, pty] of [
+    ["SIGHUP", 129, "1"],
+    ["SIGTERM", 143, "1"],
+    ["SIGINT", 130, "0"],
+  ]) {
+    const old = path.join(root, `codex-acct-run-${dead}-abc123`);
+    fs.mkdirSync(old);
+    fs.writeFileSync(path.join(old, "session.log"), "PRIVATE");
+    const pidFile = path.join(root, `pid-${signal}`);
+    const wrapper = spawn(process.execPath, [BIN, "auto", "--poll", "0"], {
+      env: { ...env, CODEX_ACCT_FORCE_PTY: pty, PID_FILE: pidFile },
+      stdio: "ignore",
+    });
+    const closed = once(wrapper, "close");
+    await waitForFile(pidFile);
+    wrapper.kill(signal);
+    assert.deepEqual(await closed, [status, null]);
+    assertCleanExit(fixture);
+    const pid = Number(fs.readFileSync(pidFile, "utf8"));
+    for (let i = 0; i < 40 && isRunning(pid); i++) await delay(50);
+    assert.equal(isRunning(pid), false, signal);
+  }
 });
 
 test("doctor and auto fall back to plain launch with missing or BSD script", (t) => {
@@ -692,7 +757,7 @@ test("recovery preserves ordered options without replaying payloads or guessing 
   );
 });
 
-test("add preserves history on login failure and success", async () => {
+test("add preserves history on login failure, interruption and success", async () => {
   const { root, codexDir, storeDir, env } = makeEnv();
   try {
     const fakeBin = path.join(root, "bin");
@@ -704,7 +769,12 @@ test("add preserves history on login failure and success", async () => {
 import fs from "node:fs";
 import path from "node:path";
 if (process.env.FAIL_LOGIN === "1") process.exit(1);
-fs.writeFileSync(path.join(process.env.CODEX_HOME, "auth.json"), process.env.NEW_AUTH);
+if (process.env.PID_FILE) {
+  fs.writeFileSync(process.env.PID_FILE, String(process.pid));
+  setTimeout(() => {}, 15000);
+} else {
+  fs.writeFileSync(path.join(process.env.CODEX_HOME, "auth.json"), process.env.NEW_AUTH);
+}
 `,
     );
     fs.chmodSync(fakeCodex, 0o755);
@@ -726,6 +796,32 @@ fs.writeFileSync(path.join(process.env.CODEX_HOME, "auth.json"), process.env.NEW
       "rt-a-orig",
     );
 
+    // SIGKILL allows no cleanup, so the next command restores the login.
+    const stash = path.join(codexDir, ".codex-acct-locks", "stash-auth.json");
+    for (const signal of ["SIGINT", "SIGKILL"]) {
+      const pidFile = path.join(root, `login-${signal}`);
+      const add = spawn(process.execPath, [BIN, "add", "seat2"], {
+        env: { ...env, PATH: `${fakeBin}:${env.PATH}`, PID_FILE: pidFile },
+        stdio: "ignore",
+      });
+      const closed = once(add, "close");
+      await waitForFile(pidFile);
+      assert.equal(fs.existsSync(live), false);
+      add.kill(signal);
+      await closed;
+      if (signal === "SIGKILL") {
+        process.kill(Number(fs.readFileSync(pidFile, "utf8")), "SIGKILL");
+        assert.ok(fs.existsSync(stash));
+        assert.equal(runCli(["use", "seat1"], env).status, 0);
+      }
+      assert.equal(fs.existsSync(stash), false);
+      assert.equal(
+        JSON.parse(fs.readFileSync(live, "utf8")).tokens.refresh_token,
+        "rt-a-orig",
+      );
+      checkHistory();
+    }
+
     const okRes = runCli(["add", "seat2"], {
       ...env,
       PATH: `${fakeBin}:${env.PATH}`,
@@ -743,6 +839,27 @@ fs.writeFileSync(path.join(process.env.CODEX_HOME, "auth.json"), process.env.NEW
     checkHistory();
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the reset time comes from the last full window", () => {
+  const usage = (primary, secondary, extra) => ({
+    ok: true,
+    primary: { usedPercent: primary, resetAfterSeconds: 3600 },
+    secondary: { usedPercent: secondary, resetAfterSeconds: 259200 },
+    ...extra,
+  });
+  for (const [value, seconds] of [
+    [usage(10, 100), 259200],
+    [usage(100, 10), 3600],
+    [usage(100, 100), 259200],
+    [usage(10, 10, { limitReached: true }), 3600],
+  ]) {
+    assert.equal(usageResetSeconds(value), seconds);
+    assert.equal(
+      formatStatusCell({ cooldownSec: 0, usage: value }),
+      "LIMIT REACHED",
+    );
   }
 });
 
@@ -900,8 +1017,13 @@ function twoProfileFixture(t, executable) {
 }
 
 test("auto stays on the current login when quota is unavailable or empty", async (t) => {
-  const fixture = twoProfileFixture(t, "#!/bin/sh\necho launched\n");
+  // Text in the chat can look like a limit message.
+  const fixture = twoProfileFixture(
+    t,
+    "#!/bin/sh\necho launched\necho 'You can add credits here'\nsleep 1\n",
+  );
   const { env, live, login } = fixture;
+  env.CODEX_ACCT_FORCE_PTY = "1";
   const requests = [];
   const { server, url } = await startMockUsageServer((req) => {
     const id = req.headers["chatgpt-account-id"];
@@ -917,12 +1039,13 @@ test("auto stays on the current login when quota is unavailable or empty", async
       });
       assert.equal(result.status, 0, result.stderr);
       assert.match(result.stdout, /launched/);
-      assert.doesNotMatch(result.stderr, /Auto-selected/);
+      assert.doesNotMatch(result.stderr, /Auto-selected|hit limit|STOPPED/);
       assert.equal(fs.readFileSync(live, "utf8"), login);
       assertCleanExit(fixture);
     }
   }
-  assert.deepEqual(requests, ["last", "last"]);
+  assert.ok(requests.length >= 2);
+  assert.deepEqual([...new Set(requests)], ["last"]);
 });
 
 test("exec preserves the exit status and login for unconfirmed quota messages", async (t) => {
@@ -1710,15 +1833,19 @@ execFileSync(process.execPath, [${JSON.stringify(BIN)}, "session-start"], {
 
 test("auto never guesses or forks when the hook is missing or resume fails", async () => {
   const { root, codexDir, env } = makeEnv();
-  const { server, url } = await startMockUsageServer({
-    "acct-111": {},
-    "acct-222": { rate_limit: { allowed: true } },
-  });
+  // The first account hits its limit after Codex starts.
+  const calls = path.join(root, "calls");
+  const { server, url } = await startMockUsageServer((req) => ({
+    rate_limit: {
+      allowed:
+        req.headers["chatgpt-account-id"] !== "acct-111" ||
+        !fs.existsSync(calls),
+    },
+  }));
   env.CODEX_ACCT_USAGE_URL = url;
   try {
     const fakeBin = path.join(root, "bin");
     fs.mkdirSync(fakeBin);
-    const calls = path.join(root, "calls");
     fs.writeFileSync(
       fakeCodexPath(fakeBin),
       `#!/usr/bin/env node

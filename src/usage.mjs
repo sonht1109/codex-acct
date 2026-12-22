@@ -37,14 +37,20 @@ export function isUsageLimited(usage) {
 export function usageResetSeconds(usage) {
   if (!usage || !usage.ok) return 1800;
   const now = Math.floor(Date.now() / 1000);
-  const candidates = [];
+  const all = [];
+  const full = [];
   for (const win of [usage.primary, usage.secondary]) {
     if (!win) continue;
-    if (win.resetAt && win.resetAt > now) candidates.push(win.resetAt - now);
-    else if (win.resetAfterSeconds && win.resetAfterSeconds > 0)
-      candidates.push(win.resetAfterSeconds);
+    let seconds = 0;
+    if (win.resetAt && win.resetAt > now) seconds = win.resetAt - now;
+    else if (win.resetAfterSeconds > 0) seconds = win.resetAfterSeconds;
+    if (!seconds) continue;
+    all.push(seconds);
+    if (win.usedPercent >= 100) full.push(seconds);
   }
-  return candidates.length > 0 ? Math.min(...candidates) : 1800;
+  // Quota returns only after the last full window resets.
+  if (full.length > 0) return Math.max(...full);
+  return all.length > 0 ? Math.min(...all) : 1800;
 }
 
 export function earliestResetInfo(snaps) {
@@ -317,7 +323,7 @@ export function formatStatusCell(snap) {
   if (!u.ok) return u.error;
   if (u.limitReached || u.allowed === false) return "LIMIT REACHED";
   if (u.overageLimitReached) return "OVERAGE CAP";
-  if (u.rateLimitReachedType) return "LIMIT REACHED";
+  if (isUsageLimited(u)) return "LIMIT REACHED";
   if (u.unlimited) return "OK (unlimited)";
   if (u.hasCredits && u.balance !== null && u.balance !== undefined)
     return `OK (bal:${u.balance})`;

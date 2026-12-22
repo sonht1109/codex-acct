@@ -19,10 +19,12 @@ import {
 import { hasPtySupport } from "./pty.mjs";
 import { hookHealth } from "./doctor.mjs";
 import { createMonitor } from "./monitor.mjs";
+import { onStopSignal } from "./signals.mjs";
 import {
   activeForLaunch,
   checkActiveProfile,
   findCodexBin,
+  isPidAlive,
   sameAccountIdentity,
   liveAuthPath,
   liveSessions,
@@ -50,7 +52,8 @@ import {
 const TRIGGER_LIMIT_RE =
   /you'?ve hit your usage limit|usage[\s_-]?limit|rate[\s_-]?limit|too many requests|\b429\b|quota exceeded|limit reached|overage limit|credit.*exhaust|out of credits|workspace[^\n]*credit limit|credit limit|add credits|credits? depleted|workspace_member_credits_depleted|request a limit increase/i;
 
-// Matches explicit Codex limit banners only (used if usage API is unreachable).
+// Matches explicit Codex limit banners only. This text never authorizes a switch.
+// It only shows which chat needs the continuation prompt.
 const STRICT_BANNER_RE =
   /you'?ve hit your usage limit|usage limit reached|overage limit reached|credits? exhausted|out of credits|credit limit|add credits|credits? depleted|request a limit increase/i;
 
@@ -89,7 +92,7 @@ function readNewLogChunk(logPath, offset) {
 }
 
 // Another program can still change the login outside the wrapper's locks.
-async function verifyActiveLimited(attempt, recentCleanText, urgent) {
+async function verifyActiveLimited(attempt, urgent) {
   const meta = parseAuthMeta(liveAuthPath());
   if (!sameAccountIdentity(meta, attempt.meta)) {
     return { changed: true };
@@ -108,13 +111,8 @@ async function verifyActiveLimited(attempt, recentCleanText, urgent) {
       };
     }
   }
-  // If usage API is unreachable, switch only on explicit Codex limit banners.
-  return {
-    limited: STRICT_BANNER_RE.test(recentCleanText),
-    resetSec: 1800,
-    confirmedByApi: false,
-    name: attempt.name,
-  };
+  // Chat text can quote a limit banner. Without quota data, keep the login.
+  return { limited: false, confirmedByApi: false, name: attempt.name };
 }
 
 // A failed shutdown must never be interpreted as a successful stop and
@@ -151,6 +149,7 @@ function superviseChild(child) {
   }
 
   function stop() {
+    if (stopping) return;
     stopping = true;
     if (signal("SIGTERM")) killTimer = setTimeout(forceStop, 3500);
     else forceStop();
@@ -159,12 +158,42 @@ function superviseChild(child) {
   return { stop, exit: exit.finally(() => clearTimeout(killTimer)) };
 }
 
+// A killed wrapper cannot remove its terminal log. The next one does it.
+function removeDeadRuns() {
+  const root = os.tmpdir();
+  for (const name of fs.readdirSync(root)) {
+    const pid = /^codex-acct-run-(\d+)-/.exec(name)?.[1];
+    if (!pid || isPidAlive(Number(pid))) continue;
+    try {
+      fs.rmSync(path.join(root, name), { recursive: true, force: true });
+    } catch {
+      // Old logs must not block a new session.
+    }
+  }
+}
+
 async function spawnInteractiveAttempt(codexBin, codexArgs, options) {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-acct-run-"));
+  const interrupt = { exitCode: 0, stop() {} };
+  const removeHandlers = onStopSignal((_name, exitCode) => {
+    interrupt.exitCode ||= exitCode;
+    interrupt.stop();
+  });
+  let tmpDir;
   try {
-    return await runAttempt(codexBin, codexArgs, options, tmpDir);
+    tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), `codex-acct-run-${process.pid}-`),
+    );
+    const res = await runAttempt(
+      codexBin,
+      codexArgs,
+      options,
+      tmpDir,
+      interrupt,
+    );
+    return interrupt.exitCode ? { interrupted: interrupt.exitCode } : res;
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+    removeHandlers();
   }
 }
 
@@ -173,6 +202,7 @@ async function runAttempt(
   codexArgs,
   { pollIntervalMs, usePtyWrapper, attempt },
   tmpDir,
+  interrupt,
 ) {
   fs.chmodSync(tmpDir, 0o700);
   const logPath = path.join(tmpDir, "session.log");
@@ -200,6 +230,7 @@ async function runAttempt(
   }
 
   const supervised = superviseChild(child);
+  interrupt.stop = supervised.stop;
   let logOffset = 0;
   let recentText = "";
   let verifying = false;
@@ -281,16 +312,15 @@ async function runAttempt(
     if (request) join(request);
   }
 
-  const triggerVerify = async (sourceText, urgent = false) => {
+  const triggerVerify = async (urgent = false) => {
     if (verifying || limitTriggered || closed) return;
     verifying = true;
     try {
-      const verdict = await verifyActiveLimited(attempt, sourceText, urgent);
+      const verdict = await verifyActiveLimited(attempt, urgent);
       if (closed || limitTriggered) return;
       monitorError = false;
       if (verdict.limited && sessionCount() > 1) {
-        // Text on one screen is not enough to stop the other terminals.
-        if (verdict.confirmedByApi) await coordinate(verdict);
+        await coordinate(verdict);
         return;
       }
       if (verdict.confirmedByApi && !verdict.limited) warnOnce("");
@@ -320,7 +350,7 @@ async function runAttempt(
           encryptedContentHit = true;
         }
         if (TRIGGER_LIMIT_RE.test(text)) {
-          void triggerVerify(recentText, true);
+          void triggerVerify(true);
         }
       }, 400)
     : null;
@@ -335,7 +365,7 @@ async function runAttempt(
               join(request);
               return;
             }
-            void triggerVerify(recentText);
+            void triggerVerify();
           },
           Math.min(pollIntervalMs, 400),
         )
@@ -359,6 +389,7 @@ async function runAttempt(
     clearInterval(logTimer);
     clearInterval(pollTimer);
   }
+  if (interrupt.exitCode) return null;
 
   if (usePtyWrapper) {
     const { text } = readNewLogChunk(logPath, logOffset);
@@ -373,9 +404,9 @@ async function runAttempt(
     !warning &&
     ((code ?? 0) !== 0 || TRIGGER_LIMIT_RE.test(recentText))
   ) {
-    const verdict = await verifyActiveLimited(attempt, recentText, true).catch(
-      () => ({ limited: false }),
-    );
+    const verdict = await verifyActiveLimited(attempt, true).catch(() => ({
+      limited: false,
+    }));
     if (verdict.changed || (verdict.limited && sessionCount() === 1)) {
       limitTriggered = verdict;
     }
@@ -433,6 +464,7 @@ export function notifyAllLimited(
 
 export function runAutoSession(options = {}) {
   const pollIntervalMs = Math.floor((options.pollIntervalSec ?? 20) * 1000);
+  removeDeadRuns();
   return withSession(async () => {
     const monitor = createMonitor(pollIntervalMs);
     try {
@@ -560,6 +592,7 @@ async function runInteractive({
       attempt,
     });
 
+    if (res.interrupted) return res.interrupted;
     const request = res.limitTriggered?.request;
     if (request) {
       active = await runFailover(request);
