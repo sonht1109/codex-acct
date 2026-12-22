@@ -19,6 +19,7 @@ import {
   listProfileNames,
   markCooldown,
   removeProfile,
+  renameProfile,
   saveCurrent,
   switchTo,
   withSession,
@@ -58,13 +59,14 @@ Usage:
                                   Switch to next healthiest account (optionally resume/fork)
   codex-acct auto [--resume [UUID]] [--no-prompt] [--poll <sec>] [--force] [-- codex args...]
                                   Monitor limits and recover the exact thread (alias: run).
-                                  New interactive threads require the SessionStart hook.
+                                  Systems other than Linux need the SessionStart hook.
   --resume [UUID]                 Resume a specific chat or the latest in this directory.
   codex-acct auto -- resume       Choose a chat from the Codex history picker.
   codex-acct session-start        Record the current UUID for auto (Codex hook only)
   codex-acct doctor [--json]      Check local setup and account state without switching
   codex-acct sessions [--json]    List active wrappers and monitor roles for this home
   codex-acct exec [args...]       Run 'codex exec' with auto rate-limit failover
+  codex-acct rename <old> <new>   Rename a saved profile (alias: mv)
   codex-acct rm <name>            Delete a saved profile`);
 }
 
@@ -432,6 +434,16 @@ export async function main(argv) {
     if (cmd === "exec") {
       const extra = args[0] === "--" ? args.slice(1) : args;
       return await withSession(() => runExecWithFailover(extra));
+    }
+
+    if (cmd === "rename" || cmd === "mv") {
+      if (args.length !== 2) {
+        throw new Error("Usage: codex-acct rename <old> <new>");
+      }
+      const [oldName, newName] = args;
+      await withStoreLock(() => renameProfile(oldName, newName));
+      console.log(`Renamed profile '${oldName}' to '${newName}'.`);
+      return 0;
     }
 
     if (cmd === "rm") {

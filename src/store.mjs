@@ -619,6 +619,34 @@ export function addNewAccount(name, extraLoginArgs = []) {
   }
 }
 
+export function renameProfile(oldName, newName) {
+  validateName(oldName);
+  validateName(newName);
+  // An open session keeps the old name in memory.
+  requireIdleHome();
+  const from = path.join(profilesDir(), oldName);
+  const to = path.join(profilesDir(), newName);
+  if (!fs.existsSync(path.join(from, "auth.json"))) {
+    throw new Error(`Profile '${oldName}' does not exist.`);
+  }
+  if (fs.existsSync(to)) {
+    throw new Error(`Profile '${newName}' already exists. Pick another name.`);
+  }
+  const state = loadState();
+  fs.renameSync(from, to);
+  try {
+    if (oldName in state.cooldowns) {
+      const { [oldName]: until, ...others } = state.cooldowns;
+      saveState({ ...state, cooldowns: { ...others, [newName]: until } });
+    }
+    if (getRecordedActive() === oldName) setRecordedActive(newName);
+  } catch (err) {
+    fs.renameSync(to, from);
+    saveState(state);
+    throw err;
+  }
+}
+
 export function removeProfile(name) {
   validateName(name, { allowBackup: true });
   requireIdleHome();

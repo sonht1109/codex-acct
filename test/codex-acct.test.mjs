@@ -213,6 +213,65 @@ test("save and switch preserve history, token sync-back and permissions", async 
   }
 });
 
+test("rename keeps the login, active pointer and cooldown, and refuses unsafe changes", () => {
+  const { root, codexDir, storeDir, env } = makeEnv();
+  try {
+    const live = path.join(codexDir, "auth.json");
+    for (const n of [1, 2]) {
+      fs.writeFileSync(live, makeAuthJson(`u${n}@biz.com`, `acct-${n}`, "rt"));
+      assert.equal(runCli(["save", `seat${n}`], env).status, 0);
+    }
+    const login = fs.readFileSync(live);
+    const statePath = path.join(storeDir, "state.json");
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify({ cooldowns: { seat1: 1, seat2: 4102444800 } }),
+    );
+    for (const [args, message] of [
+      [["seat2"], /Usage/],
+      [["missing", "work"], /does not exist/],
+      [["seat2", "seat1"], /already exists/],
+      [["seat2", "../work"], /Account name/],
+      [["seat2", "_unsaved_x"], /reserved/],
+    ]) {
+      const res = runCli(["rename", ...args], env);
+      assert.equal(res.status, 1);
+      assert.match(res.stderr, message);
+    }
+    const lock = path.join(
+      codexDir,
+      ".codex-acct-locks",
+      `run-${process.pid}-ready-x`,
+    );
+    fs.mkdirSync(lock);
+    assert.match(
+      runCli(["rename", "seat2", "work"], env).stderr,
+      /Another codex-acct session/,
+    );
+    fs.rmdirSync(lock);
+
+    const renamed = runCli(["rename", "seat2", "work"], env);
+    assert.equal(renamed.status, 0, renamed.stderr);
+    const profiles = path.join(storeDir, "profiles");
+    assert.deepEqual(fs.readdirSync(profiles).sort(), ["seat1", "work"]);
+    assert.deepEqual(
+      fs.readFileSync(path.join(profiles, "work", "auth.json")),
+      login,
+    );
+    assert.deepEqual(fs.readFileSync(live), login);
+    assert.equal(
+      fs.readFileSync(path.join(storeDir, "active"), "utf8").trim(),
+      "work",
+    );
+    assert.deepEqual(JSON.parse(fs.readFileSync(statePath)).cooldowns, {
+      seat1: 1,
+      work: 4102444800,
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("reselect keeps the live file and saves its rotated login without clearing cooldown", () => {
   const { root, codexDir, storeDir, env } = makeEnv();
   try {

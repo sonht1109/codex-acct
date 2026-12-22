@@ -175,6 +175,7 @@ codex-acct exec "fix failing tests"
 | `codex-acct next [--resume [UUID] \| --fork]`                              | Switch to next healthiest account                     |
 | `codex-acct auto [--resume [UUID]] [--no-prompt] [--poll <sec>] [--force]` | Fully-auto interactive session (alias: `run`)         |
 | `codex-acct exec [args...]`                                                | `codex exec` with automatic rate-limit failover       |
+| `codex-acct rename <old> <new>`                                            | Rename a saved profile (alias: mv)                    |
 | `codex-acct rm <name>`                                                     | Delete a saved profile                                |
 
 ## TUI Keys
@@ -264,5 +265,6 @@ as it finds it and cannot reconstruct previously overwritten ownership.
 - **Single-session recovery** applies when only one wrapped session is active. On a confirmed limit the wrapper stops the child, marks the profile in cooldown and checks for a healthy fallback. With a verified session ID it requests a native resume on that profile. Use `--no-prompt` to omit the continuation prompt.
 - **Limit detection** covers usage limits and exhausted workspace credits. After a failed `exec`, a limit message triggers a fresh quota check. Only a confirmed limit starts a cooldown. If the check fails or quota is still available, `exec` keeps the login and returns the original exit code.
 - **Unavailable quota** includes empty usage responses. At startup, `auto` keeps the current login through temporary outages unless it is expired, rejected or on cooldown. Automatic switches require a verified quota reading for the destination profile.
+- **Limitation: no automatic token renewal for inactive accounts.** Codex renews only the token of the active account. After the saved token of an inactive account expires, its quota check fails and automatic switches skip it. To renew it, close all wrapped sessions, run `codex-acct use <name>`, then `command codex exec --skip-git-repo-check "hi"`, then `codex-acct save <name>`. If Codex asks you to sign in again, run `codex login` after `codex-acct use <name>`, then save. `codex login` revokes the login that is active at that time, so select the correct account first.
 - **All accounts limited:** Stops cleanly (exit code 0), rings terminal bell (and `notify-send` if available), and prints the earliest reset time. It does not wait or loop.
 - **Enterprise privacy:** Keep all seats within the same Enterprise org, and avoid running two different accounts concurrently in the same `~/.codex` folder.
