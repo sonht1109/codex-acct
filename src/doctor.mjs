@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { hookConfigured } from "./hooks.mjs";
 import { monitorStatus } from "./monitor.mjs";
 import {
   codexHome,
@@ -17,42 +18,6 @@ import {
 
 function result(status, message) {
   return { status, message };
-}
-
-function hookCommand(command) {
-  if (typeof command !== "string") return null;
-  const match = /^((?:[^\s]*\/)?codex-acct)\s+session-start$/.exec(
-    command.trim(),
-  );
-  return match?.[1];
-}
-
-function hookConfigured(dir) {
-  const json = path.join(dir, "hooks.json");
-  if (fs.existsSync(json)) {
-    const groups = JSON.parse(fs.readFileSync(json, "utf8")).hooks
-      ?.SessionStart;
-    for (const group of groups ?? []) {
-      for (const hook of group.hooks ?? []) {
-        const bin = hook.type === "command" && hookCommand(hook.command);
-        if (bin) return bin;
-      }
-    }
-  }
-  const toml = path.join(dir, "config.toml");
-  if (!fs.existsSync(toml)) return false;
-  // Recognize the documented inline array-of-tables form without executing
-  // shell commands or claiming that Codex has approved this hook.
-  let inHook = false;
-  for (const line of fs.readFileSync(toml, "utf8").split(/\r?\n/)) {
-    if (/^\s*\[/.test(line)) {
-      inHook = /^\s*\[\[hooks\.SessionStart\.hooks\]\]/.test(line);
-    } else if (inHook) {
-      const match = /^\s*command\s*=\s*["']([^"']+)["']/.exec(line);
-      if (match && hookCommand(match[1])) return hookCommand(match[1]);
-    }
-  }
-  return false;
 }
 
 export function hookHealth(args = []) {

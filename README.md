@@ -54,8 +54,18 @@ and replaced on the next check.
 ```bash
 git clone git@github.com:sonht1109/codex-acct.git
 cd codex-acct
-npm run install-bin   # symlinks ~/.local/bin/codex-acct
+npm run install-bin
 ```
+
+The installer links `~/.local/bin/codex-acct` and registers
+`codex-acct session-start` in `$CODEX_HOME/hooks.json` (default
+`~/.codex/hooks.json`). It keeps existing hooks and skips registration if
+the command already appears in a SessionStart group or the documented
+inline TOML form. You can rerun it after a manual setup.
+
+Make sure `~/.local/bin` is on your PATH. **Open `/hooks` in Codex**,
+review and trust the command, then start a new session. The installer
+leaves hook approval to you. Run `codex-acct doctor` to check registration.
 
 ## Update
 
@@ -67,15 +77,16 @@ git pull --ff-only
 ```
 
 The `~/.local/bin/codex-acct` symlink points into the repo, so new runs use the updated code.
+If you installed before automatic hook registration, run `npm run install-bin`
+once after pulling to add the hook.
 On other machines, pull (or clone) and run `npm run install-bin` once. Run `source ~/.zshrc`
 in already-open shells so they load the `codex` wrapper.
 
 ## Interactive recovery setup
 
-For automatic recovery of new interactive chats, merge this entry into the
-`hooks.SessionStart` array in `$CODEX_HOME/hooks.json` (default
-`~/.codex/hooks.json`). Keep any existing hooks. If you use inline TOML hooks,
-use the [equivalent Codex configuration](https://developers.openai.com/codex/hooks/) there.
+The installer adds the following hook automatically. For manual setup, append
+the group to `hooks.SessionStart` in `hooks.json`, keeping existing groups, or
+use the [equivalent inline TOML configuration](https://developers.openai.com/codex/hooks/).
 
 ```json
 {

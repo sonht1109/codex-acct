@@ -11,6 +11,6 @@
   },
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "install-bin": "mkdir -p \"$HOME/.local/bin\" && ln -sf \"$PWD/bin/codex-acct.mjs\" \"$HOME/.local/bin/codex-acct\""
+    "install-bin": "node bin/install.mjs"
   }
 }
