@@ -1,18 +1,24 @@
 import { spawn, spawnSync } from "node:child_process";
-import fs from "node:fs";
-import { notifyAllLimited, runAutoSession } from "./auto.mjs";
+import { notifyAllLimited, runAutoSession, stripAnsi } from "./auto.mjs";
 import {
+  execSessionId,
+  isLocalSession,
+  recordSessionStart,
+  recoveryOptions,
+} from "./session.mjs";
+import { printDoctor } from "./doctor.mjs";
+import {
+  activeForLaunch,
   addNewAccount,
+  checkActiveProfile,
   detectActiveProfile,
   findCodexBin,
   listProfileNames,
-  liveAuthPath,
   markCooldown,
-  parseAuthMeta,
   removeProfile,
   saveCurrent,
   switchTo,
-  syncThreadHistoryOwner,
+  withSession,
   withStoreLock,
 } from "./store.mjs";
 import { runTui } from "./tui.mjs";
@@ -44,8 +50,10 @@ Usage:
   codex-acct next [--resume|--fork] [--offline]
                                   Switch to next healthiest account (optionally resume/fork)
   codex-acct auto [--resume] [--no-prompt] [--poll <sec>] [--force] [-- codex args...]
-                                  Fully-auto interactive session (alias: run): picks best
-                                  account at start, monitors limits live, auto-switches & resumes
+                                  Monitor limits and resume the exact thread (alias: run).
+                                  New interactive threads require the SessionStart hook.
+  codex-acct session-start        Record the current UUID for auto (Codex hook only)
+  codex-acct doctor [--json]      Check local setup and account state without switching
   codex-acct exec [args...]       Run 'codex exec' with auto rate-limit failover
   codex-acct rm <name>            Delete a saved profile`);
 }
@@ -109,15 +117,25 @@ function runCodexExecOnce(codexBin, execArgs) {
       stdio: ["inherit", "pipe", "pipe"],
     });
     const chunks = [];
+    const json = execArgs.includes("--json");
+    const headerStream = json ? process.stdout : process.stderr;
+    let header = "";
     const onData = (buf, stream) => {
       stream.write(buf);
+      if (stream === headerStream && header.length < 16384) {
+        header += buf.subarray(0, 16384 - header.length).toString("utf8");
+      }
       chunks.push(buf.toString("utf8"));
       if (chunks.length > 200) chunks.shift();
     };
     child.stdout.on("data", (buf) => onData(buf, process.stdout));
     child.stderr.on("data", (buf) => onData(buf, process.stderr));
     child.on("close", (code) => {
-      resolve({ code: code ?? 1, tail: chunks.join("") });
+      resolve({
+        code: code ?? 1,
+        tail: chunks.join(""),
+        sessionId: execSessionId(stripAnsi(header), json),
+      });
     });
   });
 }
@@ -134,31 +152,32 @@ async function runExecWithFailover(execArgs) {
 
   const tried = new Set();
   let currentArgs = [...execArgs];
+  let threadId = null;
+  let active = activeForLaunch();
 
   while (true) {
-    let active = detectActiveProfile();
-    if (!active || tried.has(active)) {
+    if (!active) {
       const snaps = await collectSnapshots({ fetchRemote: true });
       const nxt = pickBestAccount(snaps, tried);
       if (!nxt || scoreAccount(nxt)[0] >= 4) {
         notifyAllLimited(snaps);
         return 1;
       }
-      await withStoreLock(() => switchTo(nxt.name));
+      await withStoreLock(() => switchTo(nxt.name, active));
       active = nxt.name;
     }
 
+    checkActiveProfile(active);
     tried.add(active);
-    const live = liveAuthPath();
-    if (fs.existsSync(live)) {
-      syncThreadHistoryOwner(parseAuthMeta(live));
-    }
-    const { code, tail } = await runCodexExecOnce(codexBin, currentArgs);
+    const { code, tail, sessionId } = await runCodexExecOnce(
+      codexBin,
+      currentArgs,
+    );
     if (code === 0) return 0;
 
     if (ENCRYPTED_CONTENT_RE.test(tail)) {
       console.error(
-        "\n[codex-acct] Cross-account resume hit invalid_encrypted_content. Start a fresh thread or use 'codex fork --last'.",
+        "\n[codex-acct] Codex reported invalid_encrypted_content. Reopen the original account or start a new thread with a handoff you approve.",
       );
       return code;
     }
@@ -167,6 +186,7 @@ async function runExecWithFailover(execArgs) {
       return code;
     }
 
+    checkActiveProfile(active);
     await withStoreLock(() => markCooldown(active));
     const snaps = await collectSnapshots({ fetchRemote: true });
     const nxt = pickBestAccount(snaps, tried);
@@ -178,11 +198,29 @@ async function runExecWithFailover(execArgs) {
       return code;
     }
 
+    if (
+      !sessionId ||
+      (threadId && sessionId !== threadId) ||
+      !isLocalSession(execArgs)
+    ) {
+      console.error(
+        "\n[codex-acct] Could not confirm a persistent local session. Stopped before switching. Select the conversation manually.",
+      );
+      return code;
+    }
+    threadId = sessionId;
+    const options = recoveryOptions(execArgs);
+    await withStoreLock(() => switchTo(nxt.name, active));
     console.error(
-      `\n[codex-acct] Limit hit on '${active}'. Switching to '${nxt.name}' and resuming...`,
+      `\n[codex-acct] Limit hit on '${active}'. Switched to '${nxt.name}' and resuming...`,
     );
-    await withStoreLock(() => switchTo(nxt.name));
-    currentArgs = ["resume", "--last", "Continue from where you stopped."];
+    active = nxt.name;
+    currentArgs = [
+      ...options,
+      "resume",
+      threadId,
+      "Continue from where you stopped.",
+    ];
   }
 }
 
@@ -200,6 +238,13 @@ export async function main(argv) {
   const cmd = args[0] && !args[0].startsWith("-") ? args.shift() : "tui";
 
   try {
+    if (cmd === "doctor") return printDoctor(args.includes("--json"));
+
+    if (cmd === "session-start") {
+      recordSessionStart();
+      return 0;
+    }
+
     if (cmd === "tui") {
       const offline = args.includes("--offline");
       if (!process.stdin.isTTY || !process.stdout.isTTY) {
@@ -207,16 +252,8 @@ export async function main(argv) {
         printStatusTable(snaps, false);
         return 0;
       }
-      const launchArgs = await runTui({ fetchRemote: !offline });
-      if (launchArgs !== null) {
-        const resumeOnStart =
-          launchArgs[0] === "resume" && launchArgs[1] === "--last";
-        return await runAutoSession({
-          initialArgs: resumeOnStart ? launchArgs.slice(2) : launchArgs,
-          resumeOnStart,
-          keepCurrentOnStart: true,
-        });
-      }
+      const launch = await runTui({ fetchRemote: !offline });
+      if (launch !== null) return await runAutoSession(launch);
       return 0;
     }
 
@@ -269,13 +306,15 @@ export async function main(argv) {
         current ? new Set([current]) : new Set(),
       );
       if (!nxt) throw new Error("No alternate account found.");
-      const meta = await withStoreLock(() => switchTo(nxt.name));
-      console.log(
-        `Switched active Codex account to '${nxt.name}' (${whoLabel(meta)}).`,
-      );
-      if (doResume) return launchCodex(["resume", "--last"]);
-      if (doFork) return launchCodex(["fork", "--last"]);
-      return 0;
+      return await withSession(async () => {
+        const meta = await withStoreLock(() => switchTo(nxt.name, current));
+        console.log(
+          `Switched active Codex account to '${nxt.name}' (${whoLabel(meta)}).`,
+        );
+        if (doResume) return launchCodex(["resume", "--last"]);
+        if (doFork) return launchCodex(["fork", "--last"]);
+        return 0;
+      });
     }
 
     if (cmd === "auto" || cmd === "run") {
@@ -297,10 +336,17 @@ export async function main(argv) {
           noPrompt = true;
         } else if (tok === "--force") {
           forceStart = true;
-        } else if (tok === "--poll" && i + 1 < ownArgs.length) {
+        } else if (tok === "--poll") {
           const parsed = Number(ownArgs[++i]);
-          if (Number.isNaN(parsed) || parsed < 0) {
-            throw new Error("--poll must be a non-negative number of seconds.");
+          if (
+            !Number.isFinite(parsed) ||
+            parsed < 0 ||
+            parsed > 2147483 ||
+            (parsed > 0 && parsed < 0.001)
+          ) {
+            throw new Error(
+              "--poll expects 0 or an interval of 0.001 to 2147483 seconds.",
+            );
           }
           pollIntervalSec = parsed;
         } else {
@@ -319,7 +365,7 @@ export async function main(argv) {
 
     if (cmd === "exec") {
       const extra = args[0] === "--" ? args.slice(1) : args;
-      return await runExecWithFailover(extra);
+      return await withSession(() => runExecWithFailover(extra));
     }
 
     if (cmd === "rm") {

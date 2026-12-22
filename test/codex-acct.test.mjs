@@ -4,10 +4,19 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import {
+  execSessionId,
+  interactiveSessionId,
+  recoveryOptions,
+} from "../src/session.mjs";
+import { parseAuthMeta, sameAccountIdentity } from "../src/store.mjs";
+import { createMonitor } from "../src/monitor.mjs";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { pickBestAccount } from "../src/usage.mjs";
 
+const THREAD = "01920cb1-45c8-781a-8562-2cef5593a5f0";
+const OTHER = "01920cb1-45c8-781a-8562-2cef5593a5ff";
 const BIN = path.resolve(import.meta.dirname, "../bin/codex-acct.mjs");
 
 function makeJwt(payload) {
@@ -58,6 +67,9 @@ function makeEnv() {
     CODEX_HOME: codexDir,
     CODEX_ACCT_STORE: storeDir,
     CODEX_ACCT_SKIP_DAEMON: "1",
+    CODEX_ACCT_USAGE_URL: "http://127.0.0.1:1/usage",
+    CODEX_ACCT_NO_NOTIFY: "1",
+    CODEX_ACCT_SESSION_DIR: "",
   };
   return { root, codexDir, storeDir, env };
 }
@@ -77,7 +89,55 @@ function runCliAsync(args, env) {
   });
 }
 
-test("save, switch, token sync-back, and secret file permissions", () => {
+// Node 20 exercises byte preservation with an opaque state file.
+async function seedHistory(home) {
+  const dbPath = path.join(home, "state_5.sqlite");
+  const { DatabaseSync } = await import("node:sqlite").catch((err) => {
+    if (err.code !== "ERR_UNKNOWN_BUILTIN_MODULE") throw err;
+    return {};
+  });
+  if (DatabaseSync) {
+    const db = new DatabaseSync(dbPath);
+    db.exec(
+      "CREATE TABLE threads (id TEXT PRIMARY KEY, creator_account_id TEXT, creator_user_id TEXT);",
+    );
+    db.prepare("INSERT INTO threads VALUES (?, ?, ?)").run(
+      THREAD,
+      "acct-222",
+      "user-acct-222",
+    );
+    db.close();
+  } else {
+    fs.writeFileSync(dbPath, "opaque state");
+  }
+  const paths = [dbPath];
+  for (const [dir, id, owner] of [
+    ["sessions/2026/12/21", THREAD, "acct-222"],
+    ["archived_sessions", OTHER, "acct-111"],
+  ]) {
+    const folder = path.join(home, dir);
+    fs.mkdirSync(folder, { recursive: true });
+    const file = path.join(folder, `rollout-${id}.jsonl`);
+    const meta = {
+      type: "session_meta",
+      payload: {
+        id,
+        account_scoped: true,
+        creator_account_id: owner,
+        creator_user_id: `user-${owner}`,
+      },
+    };
+    fs.writeFileSync(file, JSON.stringify(meta) + '\n{"type":"event_msg"}\n');
+    paths.push(file);
+  }
+  const originals = paths.map((file) => fs.readFileSync(file));
+  return () =>
+    paths.forEach((file, i) => {
+      assert.deepEqual(fs.readFileSync(file), originals[i], file);
+    });
+}
+
+test("save and switch preserve history, token sync-back and permissions", async () => {
   const { root, codexDir, storeDir, env } = makeEnv();
   try {
     const live = path.join(codexDir, "auth.json");
@@ -93,114 +153,10 @@ test("save, switch, token sync-back, and secret file permissions", () => {
       makeAuthJson("b@biz.com", "acct-222", "rt-b-v2-rotated"),
     );
 
-    // Create a mock state_5.sqlite and rollout JSONL files with seat2-owned thread metadata.
-    const dbPath = path.join(codexDir, "state_5.sqlite");
-    const db = new DatabaseSync(dbPath);
-    db.exec(
-      "CREATE TABLE threads (id TEXT PRIMARY KEY, creator_account_id TEXT, creator_user_id TEXT);",
-    );
-    db.prepare(
-      "INSERT INTO threads (id, creator_account_id, creator_user_id) VALUES (?, ?, ?)",
-    ).run("t-1", "acct-222", "user-acct-222");
-    db.close();
-
-    const rolloutDir = path.join(codexDir, "sessions", "2026", "12", "21");
-    fs.mkdirSync(rolloutDir, { recursive: true });
-    const rolloutPath = path.join(rolloutDir, "rollout-t-1.jsonl");
-    const tailLine = JSON.stringify({
-      type: "event_msg",
-      payload: { type: "task_started" },
-    });
-    const origLine1 = JSON.stringify({
-      type: "session_meta",
-      payload: {
-        id: "t-1",
-        account_scoped: true,
-        creator_account_id: "acct-222",
-        creator_user_id: "user-acct-222",
-      },
-    });
-    fs.writeFileSync(rolloutPath, `${origLine1}\n${tailLine}\n`);
-    const origSize = fs.statSync(rolloutPath).size;
-    const origTailOffset = Buffer.byteLength(origLine1, "utf8") + 1;
-
-    const archivedDir = path.join(codexDir, "archived_sessions");
-    fs.mkdirSync(archivedDir, { recursive: true });
-    const archivedPath = path.join(archivedDir, "rollout-t-2.jsonl");
-    const archLine1 = JSON.stringify({
-      type: "session_meta",
-      payload: {
-        id: "t-2",
-        account_scoped: true,
-        creator_account_id: "acct-222",
-        creator_user_id: "user-acct-222",
-      },
-    });
-    fs.writeFileSync(archivedPath, `${archLine1}\n${tailLine}\n`);
-
+    const checkHistory = await seedHistory(codexDir);
     const sw = runCli(["use", "seat1"], env);
     assert.equal(sw.status, 0, sw.stderr);
-
-    const checkDb = new DatabaseSync(dbPath);
-    const row = checkDb
-      .prepare(
-        "SELECT creator_account_id, creator_user_id FROM threads WHERE id = 't-1'",
-      )
-      .get();
-    checkDb.close();
-    assert.equal(row.creator_account_id, "acct-111");
-    assert.equal(row.creator_user_id, "user-acct-111");
-
-    const updatedBuf = fs.readFileSync(rolloutPath);
-    assert.equal(updatedBuf.length, origSize);
-    assert.equal(
-      updatedBuf.subarray(origTailOffset).toString("utf8"),
-      `${tailLine}\n`,
-    );
-    const updatedMeta = JSON.parse(
-      updatedBuf.subarray(0, origTailOffset - 1).toString("utf8"),
-    );
-    assert.equal("account_scoped" in updatedMeta.payload, false);
-    assert.equal(updatedMeta.payload.creator_account_id, "acct-111");
-    assert.equal(updatedMeta.payload.creator_user_id, "user-acct-111");
-
-    const updatedArch = JSON.parse(
-      fs.readFileSync(archivedPath, "utf8").split("\n")[0],
-    );
-    assert.equal("account_scoped" in updatedArch.payload, false);
-    assert.equal(updatedArch.payload.creator_user_id, "user-acct-111");
-
-    // Verify fallback when a target userId is much longer than the original line budget.
-    const longPath = path.join(rolloutDir, "rollout-long.jsonl");
-    const longOrigLine1 = JSON.stringify({
-      type: "session_meta",
-      payload: {
-        id: "t-long",
-        account_scoped: true,
-        creator_account_id: "acct-1",
-        creator_user_id: "u1",
-      },
-    });
-    fs.writeFileSync(longPath, `${longOrigLine1}\n${tailLine}\n`);
-    const longOrigSize = fs.statSync(longPath).size;
-    fs.writeFileSync(
-      live,
-      makeAuthJson(
-        "long@biz.com",
-        "acct-long-id-1234567890",
-        "rt-long",
-        "enterprise",
-        "user-very-long-identifier-exceeding-account-scoped-budget-1234567890",
-      ),
-    );
-    assert.equal(runCli(["save", "seat3"], env).status, 0);
-    assert.equal(runCli(["use", "seat3"], env).status, 0);
-    const longBuf = fs.readFileSync(longPath);
-    assert.equal(longBuf.length, longOrigSize);
-    const longMeta = JSON.parse(longBuf.toString("utf8").split("\n")[0]);
-    assert.equal("account_scoped" in longMeta.payload, false);
-    assert.equal(runCli(["use", "seat1"], env).status, 0);
-    assert.equal(runCli(["rm", "seat3"], env).status, 0);
+    checkHistory();
 
     const savedSeat2 = JSON.parse(
       fs.readFileSync(
@@ -220,17 +176,216 @@ test("save, switch, token sync-back, and secret file permissions", () => {
     fs.writeFileSync(live, makeAuthJson("c@biz.com", "acct-333", "rt-c"));
     assert.equal(runCli(["use", "seat2"], env).status, 0);
     const unsaved = fs
-      .readdirSync(path.join(storeDir, "profiles"))
+      .readdirSync(path.join(storeDir, "backups"))
       .find((n) => n.startsWith("_unsaved_"));
     assert.ok(unsaved);
-    assert.equal(runCli(["rm", unsaved], env).status, 0);
     assert.ok(!fs.existsSync(path.join(storeDir, "profiles", unsaved)));
+    assert.equal(
+      fs.statSync(path.join(storeDir, "backups", unsaved, "auth.json")).mode &
+        0o777,
+      0o600,
+    );
+    assert.notEqual(runCli(["use", unsaved], env).status, 0);
+    assert.equal(runCli(["rm", unsaved], env).status, 0);
+    assert.ok(!fs.existsSync(path.join(storeDir, "backups", unsaved)));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("add rolls back on login failure and saves on success", () => {
+test("reselect keeps the live file and saves its rotated login without clearing cooldown", () => {
+  const { root, codexDir, storeDir, env } = makeEnv();
+  try {
+    const live = path.join(codexDir, "auth.json");
+    fs.writeFileSync(live, makeAuthJson("a@biz.com", "team", "old"));
+    assert.equal(runCli(["save", "work"], env).status, 0);
+    const rotated = makeAuthJson("a@biz.com", "team", "new");
+    fs.writeFileSync(live, rotated);
+    const inode = fs.statSync(live).ino;
+    const state = path.join(storeDir, "state.json");
+    fs.writeFileSync(
+      state,
+      JSON.stringify({ cooldowns: { work: 9999999999 } }),
+    );
+    assert.equal(runCli(["use", "work"], env).status, 0);
+    assert.equal(fs.statSync(live).ino, inode);
+    assert.equal(fs.readFileSync(live, "utf8"), rotated);
+    assert.equal(
+      fs.readFileSync(
+        path.join(storeDir, "profiles", "work", "auth.json"),
+        "utf8",
+      ),
+      rotated,
+    );
+    assert.equal(JSON.parse(fs.readFileSync(state)).cooldowns.work, 9999999999);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("identity requires workspace and member, ignoring stale active pointers and backup profiles", () => {
+  const { root, codexDir, storeDir, env } = makeEnv();
+  try {
+    const legacy = { accountId: "team", email: "a@biz.com" };
+    assert.equal(sameAccountIdentity(legacy, legacy), true);
+    assert.equal(
+      sameAccountIdentity(legacy, { ...legacy, userId: "other" }),
+      false,
+    );
+    assert.equal(
+      sameAccountIdentity({ accountId: "team" }, { accountId: "team" }),
+      false,
+    );
+    const live = path.join(codexDir, "auth.json");
+    const original = makeAuthJson(
+      legacy.email,
+      "team",
+      "original",
+      "team",
+      "member",
+    );
+    fs.writeFileSync(live, original);
+    assert.equal(runCli(["save", "work"], env).status, 0);
+    const oldBackup = path.join(storeDir, "profiles", "_unsaved_123");
+    fs.mkdirSync(oldBackup);
+    fs.writeFileSync(path.join(oldBackup, "auth.json"), original);
+    for (const [workspace, member] of [
+      ["other", "member"],
+      ["team", "another"],
+    ]) {
+      fs.writeFileSync(
+        live,
+        makeAuthJson(legacy.email, workspace, "external", "team", member),
+      );
+      const rows = JSON.parse(
+        runCli(["status", "--offline", "--json"], env).stdout,
+      );
+      assert.deepEqual(
+        rows.map(({ name, active }) => [name, active]),
+        [["work", false]],
+      );
+      assert.notEqual(runCli(["save", "work"], env).status, 0);
+      assert.notEqual(runCli(["use", "_unsaved_123"], env).status, 0);
+      assert.equal(runCli(["use", "work"], env).status, 0);
+      assert.equal(fs.readFileSync(live, "utf8"), original);
+    }
+    assert.equal(fs.readdirSync(path.join(storeDir, "backups")).length, 2);
+    fs.unlinkSync(live);
+    assert.equal(
+      JSON.parse(runCli(["status", "--offline", "--json"], env).stdout)[0]
+        .active,
+      false,
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("doctor reports local health without exposing credentials or changing state", async () => {
+  const { root, codexDir, storeDir, env } = makeEnv();
+  try {
+    const fakeBin = path.join(root, "bin");
+    fs.mkdirSync(fakeBin);
+    env.PATH = `${fakeBin}:${env.PATH}`;
+    fs.writeFileSync(
+      path.join(fakeBin, "codex"),
+      "#!/bin/sh\necho --no-daemon\n",
+      { mode: 0o755 },
+    );
+    const report = () => {
+      const result = runCli(["doctor", "--json"], env);
+      assert.equal(result.status, 0, result.stderr + result.stdout);
+      assert.doesNotMatch(
+        result.stdout,
+        /fake-credential|sensitive@biz|private-workspace/,
+      );
+      const { ok, checks } = JSON.parse(result.stdout);
+      assert.equal(ok, true);
+      return Object.fromEntries(
+        checks.map(({ name, status }) => [name, status]),
+      );
+    };
+    assert.equal(report().profiles, "warn");
+    assert.equal(fs.existsSync(storeDir), false);
+    const live = path.join(codexDir, "auth.json");
+    const login = makeAuthJson(
+      "sensitive@biz.com",
+      "private-workspace",
+      "fake-credential",
+    );
+    fs.writeFileSync(live, login, { mode: 0o600 });
+    assert.equal(runCli(["save", "work"], env).status, 0);
+    const checkHistory = await seedHistory(codexDir);
+    const config = path.join(codexDir, "hooks.json");
+    fs.writeFileSync(config, "invalid json");
+    assert.equal(report().hook, "warn");
+    fs.writeFileSync(
+      config,
+      JSON.stringify({
+        hooks: {
+          SessionStart: [
+            {
+              hooks: [{ type: "command", command: "codex-acct session-start" }],
+            },
+          ],
+        },
+      }),
+    );
+    const guards = path.join(codexDir, ".codex-acct-locks");
+    fs.symlinkSync(BIN, path.join(fakeBin, "codex-acct"));
+    fs.mkdirSync(path.join(guards, `run-${process.pid}-test`));
+    fs.mkdirSync(path.join(guards, "run-2147483647-stale"));
+    const checks = report();
+    assert.equal(checks.hook, "ok");
+    assert.equal(checks.permissions, "ok");
+    assert.equal(checks.sessions, "warn");
+    assert.equal(checks.active, "ok");
+    assert.equal(fs.readdirSync(guards).length, 2);
+    assert.equal(fs.readFileSync(live, "utf8"), login);
+    checkHistory();
+    fs.chmodSync(live, 0o644);
+    assert.equal(report().permissions, "warn");
+    fs.writeFileSync(path.join(fakeBin, "codex"), "#!/bin/sh\nexit 1\n");
+    const error = runCli(["doctor"], env);
+    assert.equal(error.status, 1);
+    assert.match(error.stdout, /\[ERROR\] codex/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("recovery preserves ordered options without replaying payloads or guessing unknown flags", () => {
+  const settings = [
+    "--cd=project x",
+    "-mtest",
+    "--profile",
+    "local",
+    "-c",
+    'key="v"',
+    "--add-dir",
+    "src",
+    "--json",
+  ];
+  assert.deepEqual(
+    recoveryOptions([
+      "resume",
+      THREAD,
+      ...settings,
+      "-i",
+      "photo",
+      "--",
+      "-m",
+      "prompt",
+    ]),
+    settings,
+  );
+  assert.throws(
+    () => recoveryOptions(["--future-setting", "value"]),
+    /Resume manually/,
+  );
+});
+
+test("add preserves history on login failure and success", async () => {
   const { root, codexDir, storeDir, env } = makeEnv();
   try {
     const fakeBin = path.join(root, "bin");
@@ -251,28 +406,14 @@ fs.writeFileSync(path.join(process.env.CODEX_HOME, "auth.json"), process.env.NEW
     fs.writeFileSync(live, makeAuthJson("a@biz.com", "acct-111", "rt-a-orig"));
     assert.equal(runCli(["save", "seat1"], env).status, 0);
 
-    const rolloutDir = path.join(codexDir, "sessions", "2026", "12", "21");
-    fs.mkdirSync(rolloutDir, { recursive: true });
-    const rolloutPath = path.join(rolloutDir, "rollout-add.jsonl");
-    fs.writeFileSync(
-      rolloutPath,
-      `${JSON.stringify({
-        type: "session_meta",
-        payload: {
-          id: "t-add",
-          account_scoped: true,
-          creator_account_id: "acct-111",
-          creator_user_id: "user-acct-111",
-        },
-      })}\n{"type":"event_msg"}\n`,
-    );
-
+    const checkHistory = await seedHistory(codexDir);
     const failRes = runCli(["add", "seat2"], {
       ...env,
       PATH: `${fakeBin}:${env.PATH}`,
       FAIL_LOGIN: "1",
     });
     assert.notEqual(failRes.status, 0);
+    checkHistory();
     assert.equal(
       JSON.parse(fs.readFileSync(live, "utf8")).tokens.refresh_token,
       "rt-a-orig",
@@ -292,11 +433,7 @@ fs.writeFileSync(path.join(process.env.CODEX_HOME, "auth.json"), process.env.NEW
     assert.ok(
       fs.existsSync(path.join(storeDir, "profiles", "seat2", "auth.json")),
     );
-    const syncedAdd = JSON.parse(
-      fs.readFileSync(rolloutPath, "utf8").split("\n")[0],
-    );
-    assert.equal("account_scoped" in syncedAdd.payload, false);
-    assert.equal(syncedAdd.payload.creator_user_id, "user-acct-222");
+    checkHistory();
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -366,7 +503,58 @@ test("scoring picks healthiest account and status json hides tokens", () => {
   }
 });
 
-test("exec auto-fails over on rate limit and resumes", () => {
+test("interactive resume rejects missing, malformed and conflicting thread IDs", () => {
+  const { root, env } = makeEnv();
+  try {
+    const dir = fs.mkdtempSync(path.join(root, "markers-"));
+    const hook = (id) => {
+      const result = spawnSync(process.execPath, [BIN, "session-start"], {
+        env: { ...env, CODEX_ACCT_SESSION_DIR: dir },
+        input: JSON.stringify({
+          hook_event_name: "SessionStart",
+          session_id: id,
+        }),
+      });
+      assert.equal(result.status, 0, String(result.stderr));
+    };
+    assert.equal(interactiveSessionId(dir, ["resume", "--last"]), null);
+    assert.equal(interactiveSessionId(dir, ["fork", THREAD]), null);
+    assert.equal(interactiveSessionId(dir, ["resume", THREAD]), THREAD);
+    hook(THREAD);
+    hook(THREAD);
+    assert.equal(interactiveSessionId(dir, []), THREAD);
+    assert.equal(interactiveSessionId(dir, ["resume", OTHER]), null);
+    hook(OTHER);
+    assert.equal(interactiveSessionId(dir, []), null);
+    hook("../outside");
+    assert.equal(fs.existsSync(path.join(root, "outside")), false);
+    assert.ok(fs.existsSync(path.join(dir, "invalid")));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("exec ignores quoted IDs, partial headers and unrelated events", () => {
+  const quoted = `OpenAI Codex v1\n--------\n--------\nuser\nsession id: ${OTHER}`;
+  assert.equal(execSessionId(quoted, false), null);
+  const header = `OpenAI Codex v1\n--------\nsession id: ${THREAD}\n`;
+  assert.equal(execSessionId(header, false), null);
+  assert.equal(
+    execSessionId(header + `session id: ${OTHER}\n--------`, false),
+    null,
+  );
+  assert.equal(execSessionId('{"type":"thread.started"}', true), null);
+  assert.equal(execSessionId('{"type":', true), null);
+  assert.equal(
+    execSessionId(
+      JSON.stringify({ type: "item.completed", thread_id: OTHER }),
+      true,
+    ),
+    null,
+  );
+});
+
+test("exec resumes only the reported UUID and preserves history", async () => {
   const { root, codexDir, env } = makeEnv();
   try {
     const fakeBin = path.join(root, "bin");
@@ -380,6 +568,16 @@ import path from "node:path";
 const auth = JSON.parse(fs.readFileSync(path.join(process.env.CODEX_HOME, "auth.json"), "utf8"));
 const acct = auth.tokens.account_id;
 if (acct === "acct-111") {
+  if (process.argv.includes("--json")) {
+    console.log(JSON.stringify({ type: "thread.started", thread_id: "${THREAD}" }));
+  } else if (!process.argv.includes("missing")) {
+    console.error("OpenAI Codex v0.179.0");
+    console.error("--------");
+    console.error("session id: ${THREAD}");
+    console.error("--------");
+  }
+  console.error("user");
+  console.error("session id: ${OTHER}");
   console.error("Error: 429 rate limit reached");
   process.exit(1);
 }
@@ -395,13 +593,245 @@ console.log("SUCCESS", acct, process.argv.slice(2).join(" "));
     runCli(["save", "seat2"], env);
     runCli(["use", "seat1"], env);
 
-    const res = runCli(["exec", "hello"], {
-      ...env,
-      PATH: `${fakeBin}:${env.PATH}`,
-    });
+    const checkHistory = await seedHistory(codexDir);
+    const fakeEnv = { ...env, PATH: `${fakeBin}:${env.PATH}` };
+    for (const arg of ["missing", "--ephemeral"]) {
+      const stopped = runCli(["exec", arg], fakeEnv);
+      assert.equal(stopped.status, 1);
+      assert.match(stopped.stderr, /Stopped before switching/);
+      assert.equal(
+        JSON.parse(fs.readFileSync(live)).tokens.account_id,
+        "acct-111",
+      );
+      checkHistory();
+    }
+    const res = runCli(["exec", "hello"], fakeEnv);
     assert.equal(res.status, 0, res.stderr + res.stdout);
-    assert.match(res.stdout, /SUCCESS acct-222 exec resume --last/);
+    assert.ok(res.stdout.includes(`SUCCESS acct-222 exec resume ${THREAD} `));
+    checkHistory();
+    runCli(["use", "seat1"], env);
+    const json = runCli(
+      [
+        "exec",
+        "--json",
+        "-C",
+        "my project",
+        "-s",
+        "read-only",
+        "-m",
+        "test",
+        "-c",
+        'approval_policy="on-request"',
+        "hello",
+      ],
+      fakeEnv,
+    );
+    assert.equal(json.status, 0, json.stderr);
+    assert.ok(
+      json.stdout.includes(
+        `SUCCESS acct-222 exec --json -C my project -s read-only -m test -c approval_policy="on-request" resume ${THREAD} `,
+      ),
+      json.stdout,
+    );
+    assert.doesNotMatch(json.stdout, /hello/);
+    checkHistory();
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+async function waitFor(check, description) {
+  const deadline = Date.now() + 6000;
+  while (!check()) {
+    if (Date.now() > deadline)
+      assert.fail(`Timed out waiting for ${description}`);
+    await delay(30);
+  }
+}
+
+test("a late usage response cannot overwrite a new leader and followers request one refresh", async (t) => {
+  const { root, codexDir } = makeEnv();
+  const previousHome = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = codexDir;
+  const live = path.join(codexDir, "auth.json");
+  fs.writeFileSync(live, makeAuthJson("test@biz.com", "team", "example"));
+  const meta = parseAuthMeta(live);
+  const old = createMonitor(20000);
+  const leader = createMonitor(20000);
+  const follower = createMonitor(20000);
+  const dir = path.join(codexDir, ".codex-acct-monitor");
+  let resolvePending;
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    const n = ++calls;
+    if (n === 1)
+      await new Promise((resolve) => {
+        resolvePending = resolve;
+      });
+    return Response.json({
+      rate_limit: { primary_window: { used_percent: n } },
+    });
+  });
+  try {
+    const pending = old.read(meta);
+    await waitFor(() => resolvePending, "first request");
+    const file = path.join(
+      dir,
+      fs.readdirSync(dir).find((name) => name.endsWith(".json")),
+    );
+    const read = () => JSON.parse(fs.readFileSync(file));
+    fs.writeFileSync(file, JSON.stringify({ ...read(), expiresAt: 0 }));
+    assert.equal((await leader.read(meta)).primary.usedPercent, 2);
+    resolvePending();
+    assert.equal((await pending).ok, false);
+    await old.close();
+    assert.equal((await follower.read(meta)).primary.usedPercent, 2);
+    assert.equal(calls, 2);
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ ...read(), checkedAt: Date.now() - 1000 }),
+    );
+    const urgent = follower.read(meta, true);
+    await waitFor(() => read().refresh, "follower request");
+    assert.equal(calls, 2);
+    await leader.read(meta);
+    assert.equal((await urgent).primary.usedPercent, 3);
+    assert.equal(calls, 3);
+  } finally {
+    resolvePending?.();
+    await Promise.all([old.close(), leader.close(), follower.close()]);
+    if (previousHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previousHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("three auto terminals share polling and replace a crashed or exited leader", async () => {
+  const { root, env, codexDir } = makeEnv();
+  const requests = [];
+  const { server, url } = await startMockUsageServer(() => {
+    requests.push(Date.now());
+    return {
+      plan_type: "private-plan",
+      rate_limit: {
+        allowed: requests.length !== 2,
+        primary_window: { used_percent: 10 },
+      },
+      credits: { balance: "private-balance" },
+    };
+  });
+  const children = [];
+  const dir = path.join(codexDir, ".codex-acct-monitor");
+  function state() {
+    const name = fs.readdirSync(dir).find((entry) => entry.endsWith(".json"));
+    return name && JSON.parse(fs.readFileSync(path.join(dir, name)));
+  }
+  try {
+    const live = path.join(codexDir, "auth.json");
+    fs.writeFileSync(
+      live,
+      makeAuthJson("other@biz.com", "other-account", "other-login"),
+    );
+    assert.equal(runCli(["save", "other"], env).status, 0);
+    fs.writeFileSync(
+      live,
+      makeAuthJson("private@biz.com", "private-account", "private-login"),
+    );
+    const original = fs.readFileSync(live);
+    assert.equal(runCli(["save", "private-alias"], env).status, 0);
+    const bin = path.join(root, "bin");
+    fs.mkdirSync(bin);
+    fs.writeFileSync(
+      path.join(bin, "codex"),
+      `#!/usr/bin/env node
+import fs from "node:fs";
+if (process.argv.includes("--help")) {
+  console.log("--no-daemon");
+} else {
+  const file = process.env.CHILD_MARKER;
+  fs.writeFileSync(file, "running");
+  const parent = process.ppid;
+  setInterval(() => {
+    if (process.ppid !== parent || !fs.existsSync(file)) process.exit(0);
+  }, 25);
+  setTimeout(() => process.exit(1), 15000);
+}
+`,
+      { mode: 0o755 },
+    );
+    const shared = {
+      ...env,
+      PATH: `${bin}:${env.PATH}`,
+      CODEX_ACCT_USAGE_URL: url,
+    };
+    for (let i = 0; i < 3; i++) {
+      const marker = path.join(root, "child-" + i);
+      const child = spawn(process.execPath, [BIN, "auto", "--poll", "1"], {
+        env: { ...shared, CHILD_MARKER: marker },
+        stdio: ["ignore", "ignore", "pipe"],
+      });
+      const record = { child, marker, stderr: "" };
+      record.done = new Promise((resolve) => child.once("close", resolve));
+      child.stderr.on("data", (buf) => (record.stderr += buf));
+      children.push(record);
+    }
+    await waitFor(
+      () => children.every(({ marker }) => fs.existsSync(marker)),
+      "three live terminals",
+    );
+    assert.equal(requests.length, 1);
+    await waitFor(() => requests.length >= 2, "second periodic sample");
+    assert.ok(requests[1] - requests[0] >= 950);
+    await waitFor(
+      () =>
+        children.every((c) =>
+          c.stderr.includes("Shared account limit reached"),
+        ),
+      "shared warning",
+    );
+    assert.deepEqual(fs.readFileSync(live), original);
+    assert.equal(requests.length, 2);
+    const first = state();
+    assert.doesNotMatch(
+      JSON.stringify(first),
+      /private-|private@|access_token|refresh_token|http:/,
+    );
+    assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+    const cache = fs.readdirSync(dir).find((entry) => entry.endsWith(".json"));
+    assert.equal(fs.statSync(path.join(dir, cache)).mode & 0o777, 0o600);
+    const report = JSON.parse(runCli(["doctor", "--json"], shared).stdout);
+    assert.equal(
+      report.checks.find((c) => c.name === "monitor").pid,
+      first.pid,
+    );
+    const leader = children.find(({ child }) => child.pid === first.pid);
+    leader.child.kill("SIGKILL");
+    await leader.done;
+    await waitFor(
+      () => requests.length >= 3 && state()?.pid !== first.pid,
+      "takeover after crash",
+    );
+    const second = state();
+    const successor = children.find(({ child }) => child.pid === second.pid);
+    fs.unlinkSync(successor.marker);
+    assert.equal(await successor.done, 0, successor.stderr);
+    await waitFor(
+      () => requests.length >= 4 && state()?.pid,
+      "takeover after clean exit",
+    );
+    const last = children.find(({ child }) => child.pid === state().pid);
+    assert.notEqual(last, successor);
+    fs.unlinkSync(last.marker);
+    assert.equal(await last.done, 0, last.stderr);
+    assert.equal(state(), undefined);
+    assert.equal(requests.length, 4);
+    assert.deepEqual(fs.readFileSync(live), original);
+  } finally {
+    for (const { child } of children) {
+      if (child.exitCode === null && !child.signalCode) child.kill();
+    }
+    await Promise.all(children.map(({ done }) => done));
+    server.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
@@ -436,6 +866,71 @@ function startMockUsageServer(usageByAccount) {
     });
   });
 }
+
+// Simulate Codex invoking its configured SessionStart command inside the child.
+const runSessionHook = `
+import { execFileSync } from "node:child_process";
+execFileSync(process.execPath, [${JSON.stringify(BIN)}, "session-start"], {
+  input: JSON.stringify({ hook_event_name: "SessionStart", session_id: "${THREAD}" }),
+});
+`;
+
+test("auto never guesses or forks when the hook is missing or resume fails", async () => {
+  const { root, codexDir, env } = makeEnv();
+  try {
+    const fakeBin = path.join(root, "bin");
+    fs.mkdirSync(fakeBin);
+    const calls = path.join(root, "calls");
+    fs.writeFileSync(
+      path.join(fakeBin, "codex"),
+      `#!/usr/bin/env node
+import fs from "node:fs";
+fs.appendFileSync(process.env.CALLS, JSON.stringify(process.argv.slice(2)) + "\\n");
+if (process.argv.includes("resume")) {
+  console.error("invalid_encrypted_content");
+  process.exit(3);
+}
+console.error("Usage limit reached");
+process.exit(2);
+`,
+      { mode: 0o755 },
+    );
+    const live = path.join(codexDir, "auth.json");
+    fs.writeFileSync(live, makeAuthJson("b@biz.com", "acct-222", "rt-b"));
+    runCli(["save", "seat2"], env);
+    fs.writeFileSync(live, makeAuthJson("a@biz.com", "acct-111", "rt-a"));
+    runCli(["save", "seat1"], env);
+    const checkHistory = await seedHistory(codexDir);
+    const fakeEnv = {
+      ...env,
+      PATH: `${fakeBin}:${env.PATH}`,
+      CALLS: calls,
+      CODEX_ACCT_FORCE_PTY: "1",
+    };
+    const missing = runCli(["auto", "--poll", "0"], fakeEnv);
+    assert.equal(missing.status, 2, missing.stderr);
+    assert.match(missing.stderr, /Stopped before switching/);
+    assert.equal(
+      JSON.parse(fs.readFileSync(live)).tokens.account_id,
+      "acct-111",
+    );
+    runCli(["use", "seat1"], env);
+    const denied = runCli(["auto", "--", "resume", THREAD], fakeEnv);
+    assert.equal(denied.status, 3, denied.stderr);
+    assert.match(denied.stderr, /invalid_encrypted_content/);
+    assert.deepEqual(
+      fs
+        .readFileSync(calls, "utf8")
+        .trim()
+        .split("\n")
+        .map((s) => JSON.parse(s)),
+      [["--no-daemon"], ["--no-daemon", "resume", THREAD]],
+    );
+    checkHistory();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("auto interactive session fails over mid-session when usage API confirms limit", async () => {
   const { root, codexDir, env } = makeEnv();
@@ -492,6 +987,7 @@ test("auto interactive session fails over mid-session when usage API confirms li
       fakeCodex,
       `#!/usr/bin/env node
 import fs from "node:fs";
+${runSessionHook}
 import path from "node:path";
 const auth = JSON.parse(fs.readFileSync(path.join(process.env.CODEX_HOME, "auth.json"), "utf8"));
 const acct = auth.tokens.account_id;
@@ -519,17 +1015,35 @@ if (acct === "acct-111") {
     runCli(["save", "seat2"], env);
     runCli(["use", "seat1"], env);
 
-    const res = await runCliAsync(["auto", "--poll", "1"], {
-      ...env,
-      PATH: `${fakeBin}:${env.PATH}`,
-      CODEX_ACCT_USAGE_URL: url,
-      CODEX_ACCT_FORCE_PTY: "1",
-      FLAG_FILE: flagFile,
-    });
+    const res = await runCliAsync(
+      [
+        "auto",
+        "--poll",
+        "1",
+        "--",
+        "--model=test",
+        "-C",
+        "my project",
+        "-a",
+        "on-request",
+        "--sandbox",
+        "read-only",
+        "initial prompt",
+      ],
+      {
+        ...env,
+        PATH: `${fakeBin}:${env.PATH}`,
+        CODEX_ACCT_USAGE_URL: url,
+        CODEX_ACCT_FORCE_PTY: "1",
+        FLAG_FILE: flagFile,
+      },
+    );
     assert.equal(res.status, 0, res.stderr + res.stdout);
-    assert.match(
+    assert.ok(
+      res.stdout.includes(
+        `RESUMED_OK acct-222 --no-daemon resume ${THREAD} --model=test -C my project -a on-request --sandbox read-only Continue from where you stopped.`,
+      ),
       res.stdout,
-      /RESUMED_OK acct-222 resume --last Continue from where you stopped\./,
     );
     assert.match(res.stderr, /'seat1' hit limit -> switched to 'seat2'/);
   } finally {
@@ -625,142 +1139,100 @@ setTimeout(() => process.exit(0), 10000);
   }
 });
 
-test("auto follows a mid-session live login switch and fails over to the healthy seat", async () => {
-  const { root, codexDir, env } = makeEnv();
-  const flagFile = path.join(root, "seat2_running");
-  let seat1Limited = false;
-  let switched = false;
-
-  const emailFromRequest = (req) => {
-    const token = String(req.headers.authorization || "").replace(
-      /^Bearer\s+/i,
-      "",
-    );
-    try {
-      return (
-        JSON.parse(
-          Buffer.from(token.split(".")[1], "base64url").toString("utf8"),
-        ).email || ""
-      );
-    } catch {
-      return "";
-    }
-  };
-
-  const { server, url } = await startMockUsageServer((req) => {
-    if (emailFromRequest(req) === "a@biz.com") {
-      return {
-        plan_type: "team",
-        rate_limit: {
-          allowed: !seat1Limited,
-          limit_reached: seat1Limited,
-          primary_window: {
-            used_percent: seat1Limited ? 100 : 10,
-            reset_after_seconds: 5400,
-          },
-        },
-        credits: {
-          has_credits: true,
-          unlimited: false,
-          overage_limit_reached: false,
-        },
-      };
-    }
-    return {
-      plan_type: "team",
-      rate_limit: {
-        allowed: true,
-        limit_reached: false,
-        primary_window: { used_percent: 8, reset_after_seconds: 16000 },
-      },
-      credits: {
-        has_credits: true,
-        unlimited: false,
-        overage_limit_reached: false,
-      },
-    };
-  });
-
-  // Simulate another terminal switching to seat1 once the auto session runs on seat2.
-  const switchTimer = setInterval(() => {
-    if (switched || !fs.existsSync(flagFile)) return;
-    switched = true;
-    seat1Limited = true;
-    runCli(["use", "seat1"], env);
-  }, 50);
-
+test("another terminal cannot change a shared login while a wrapped child is running", async () => {
+  const { root, env, codexDir, storeDir } = makeEnv();
+  const { server, url } = await startMockUsageServer({});
   try {
+    const live = path.join(codexDir, "auth.json");
     const fakeBin = path.join(root, "bin");
     fs.mkdirSync(fakeBin);
-    const fakeCodex = path.join(fakeBin, "codex");
     fs.writeFileSync(
-      fakeCodex,
+      path.join(fakeBin, "codex"),
+      `#!/usr/bin/env node
+import { spawnSync } from "node:child_process";
+for (const args of [["use", "seat1"], ["add", "new"], ["next", "--offline"]]) {
+  const res = spawnSync(process.execPath, [${JSON.stringify(BIN)}, ...args], { encoding: "utf8" });
+  if (!res.status || !res.stderr.includes("Another codex-acct session")) {
+    console.error(res.stderr);
+    process.exit(1);
+  }
+}
+console.log("GUARDED");
+`,
+      { mode: 0o755 },
+    );
+    for (const n of [1, 2]) {
+      fs.writeFileSync(
+        live,
+        makeAuthJson(`u${n}@biz.com`, "shared", `rt-${n}`, "team", `user-${n}`),
+      );
+      assert.equal(runCli(["save", `seat${n}`], env).status, 0);
+    }
+    const before = fs.readFileSync(live);
+    for (const args of [
+      ["auto", "--poll", "0"],
+      ["exec", "hello"],
+    ]) {
+      const res = await runCliAsync(args, {
+        ...env,
+        PATH: `${fakeBin}:${env.PATH}`,
+        CODEX_ACCT_USAGE_URL: url,
+      });
+      assert.equal(res.status, 0, res.stderr);
+      assert.match(res.stdout, /GUARDED/);
+      assert.deepEqual(fs.readFileSync(live), before);
+    }
+    assert.deepEqual(
+      fs.readdirSync(path.join(codexDir, ".codex-acct-locks")),
+      [],
+    );
+    assert.deepEqual(fs.readdirSync(path.join(storeDir, "locks")), []);
+    assert.equal(runCli(["use", "seat1"], env).status, 0);
+  } finally {
+    server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an external login change stops recovery and never overwrites the new login", () => {
+  const { root, env, codexDir, storeDir } = makeEnv();
+  try {
+    const live = path.join(codexDir, "auth.json");
+    const fakeBin = path.join(root, "bin");
+    fs.mkdirSync(fakeBin);
+    const original = makeAuthJson("a@biz.com", "a", "rt-a");
+    const external = makeAuthJson("b@biz.com", "b", "rt-b");
+    fs.writeFileSync(live, external);
+    assert.equal(runCli(["save", "b"], env).status, 0);
+    fs.writeFileSync(live, original);
+    assert.equal(runCli(["save", "a"], env).status, 0);
+    fs.writeFileSync(
+      path.join(fakeBin, "codex"),
       `#!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
-const auth = JSON.parse(fs.readFileSync(path.join(process.env.CODEX_HOME, "auth.json"), "utf8"));
-if (auth.tokens.refresh_token === "rt-b") {
-  fs.writeFileSync(process.env.SWITCH_FLAG_FILE, "1");
-  console.log("RUN", auth.tokens.refresh_token, process.argv.slice(2).join(" "));
-  setTimeout(() => console.log("You've hit your usage limit. Try again later."), 600);
-  setTimeout(() => {
-    console.log("DONE_SEAT2");
-    process.exit(0);
-  }, 2500);
-} else {
-  console.log("WRONG_SEAT", auth.tokens.refresh_token);
-  process.exit(1);
-}
+fs.writeFileSync(path.join(process.env.CODEX_HOME, "auth.json"), process.env.EXTERNAL_LOGIN);
+console.error("Usage limit reached");
+process.exit(2);
 `,
+      { mode: 0o755 },
     );
-    fs.chmodSync(fakeCodex, 0o755);
-
-    // Two logins of one workspace share account_id but are different profiles.
-    const live = path.join(codexDir, "auth.json");
-    fs.writeFileSync(
-      live,
-      makeAuthJson("a@biz.com", "acct-shared", "rt-a", "team", "user-a"),
-    );
-    runCli(["save", "seat1"], env);
-    fs.writeFileSync(
-      live,
-      makeAuthJson("b@biz.com", "acct-shared", "rt-b", "team", "user-b"),
-    );
-    runCli(["save", "seat2"], env);
-
-    const res = await runCliAsync(["auto", "--poll", "1"], {
-      ...env,
-      PATH: `${fakeBin}:${env.PATH}`,
-      CODEX_ACCT_USAGE_URL: url,
-      CODEX_ACCT_FORCE_PTY: "1",
-      SWITCH_FLAG_FILE: flagFile,
-    });
-    assert.equal(
-      fs.readFileSync(live, "utf8").includes('"refresh_token":"rt-b"'),
-      true,
-      "auto must switch back to the healthy seat2",
-    );
-    assert.equal(res.status, 0, res.stderr + res.stdout);
-    assert.match(
-      res.stdout,
-      /RUN rt-b resume --last Continue from where you stopped\./,
-    );
-    assert.match(res.stdout, /DONE_SEAT2/);
-    assert.match(res.stderr, /'seat1' hit limit -> switched to 'seat2'/);
-    assert.doesNotMatch(res.stderr, /'seat2' hit its limit/);
-    assert.doesNotMatch(res.stderr, /STOPPED:/);
-    const statePath = path.join(env.CODEX_ACCT_STORE, "state.json");
-    const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
-    assert.ok((state.cooldowns || {}).seat1 > 0);
-    assert.equal("seat2" in (state.cooldowns || {}), false);
-    const status = JSON.parse(
-      runCli(["status", "--offline", "--json"], env).stdout,
-    );
-    assert.equal(status.find((s) => s.name === "seat1").active, false);
-    assert.equal(status.find((s) => s.name === "seat2").active, true);
+    for (const args of [
+      ["auto", "--poll", "0"],
+      ["exec", "hello"],
+    ]) {
+      fs.writeFileSync(live, original);
+      const res = runCli(args, {
+        ...env,
+        EXTERNAL_LOGIN: external,
+        PATH: `${fakeBin}:${env.PATH}`,
+      });
+      assert.notEqual(res.status, 0);
+      assert.match(res.stderr, /active login changed/);
+      assert.equal(fs.readFileSync(live, "utf8"), external);
+      assert.equal(fs.existsSync(path.join(storeDir, "state.json")), false);
+    }
   } finally {
-    clearInterval(switchTimer);
-    server.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
@@ -889,23 +1361,7 @@ console.log("RAN_ON", auth.tokens.account_id);
     runCli(["save", "seat2"], env);
     runCli(["use", "seat1"], env);
 
-    // Add an unsynced seat2 rollout file after switching to verify sticky auto syncs before launch.
-    const rolloutDir = path.join(codexDir, "sessions", "2026", "12", "21");
-    fs.mkdirSync(rolloutDir, { recursive: true });
-    const rolloutPath = path.join(rolloutDir, "rollout-sticky.jsonl");
-    fs.writeFileSync(
-      rolloutPath,
-      `${JSON.stringify({
-        type: "session_meta",
-        payload: {
-          id: "t-sticky",
-          account_scoped: true,
-          creator_account_id: "acct-222",
-          creator_user_id: "user-acct-222",
-        },
-      })}\n{"type":"event_msg"}\n`,
-    );
-
+    const checkHistory = await seedHistory(codexDir);
     const res = await runCliAsync(
       ["auto", "--poll", "0", "--", "resume", "--all"],
       {
@@ -917,11 +1373,7 @@ console.log("RAN_ON", auth.tokens.account_id);
     assert.equal(res.status, 0, res.stderr + res.stdout);
     assert.match(res.stdout, /RAN_ON acct-111/);
     assert.doesNotMatch(res.stderr, /Auto-selected 'seat2'/);
-    const syncedSticky = JSON.parse(
-      fs.readFileSync(rolloutPath, "utf8").split("\n")[0],
-    );
-    assert.equal("account_scoped" in syncedSticky.payload, false);
-    assert.equal(syncedSticky.payload.creator_user_id, "user-acct-111");
+    checkHistory();
   } finally {
     server.close();
     fs.rmSync(root, { recursive: true, force: true });

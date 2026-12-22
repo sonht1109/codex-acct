@@ -161,7 +161,10 @@ export async function fetchUsage(meta, timeoutMs = REQUEST_TIMEOUT_MS) {
   };
 }
 
-export async function collectSnapshots({ fetchRemote = true } = {}) {
+export async function collectSnapshots({
+  fetchRemote = true,
+  readActive,
+} = {}) {
   const names = listProfileNames();
   const active = detectActiveProfile();
   const state = loadState();
@@ -181,9 +184,16 @@ export async function collectSnapshots({ fetchRemote = true } = {}) {
   });
 
   if (fetchRemote && items.length > 0) {
+    // Interactive startup only needs the shared current reading when the
+    // active profile is healthy. Status and TUI refreshes still query all.
+    const current = items.find((item) => item.active);
+    if (current && readActive) {
+      current.usage = await readActive(current.meta);
+      if (scoreAccount(current)[0] < 3) return items;
+    }
     await Promise.all(
       items.map(async (item) => {
-        item.usage = await fetchUsage(item.meta);
+        if (!item.usage) item.usage = await fetchUsage(item.meta);
       }),
     );
   }

@@ -74,7 +74,9 @@ export async function runTui({ fetchRemote = true } = {}) {
 
     const maxTableRows = Math.max(1, rows - 10);
     if (snaps.length === 0) {
-      lines.push("  No saved accounts. Press 'q' and run: codex-acct save acct1");
+      lines.push(
+        "  No saved accounts. Press 'q' and run: codex-acct save acct1",
+      );
     } else {
       selected = Math.max(0, Math.min(selected, snaps.length - 1));
       const start = Math.max(0, selected - maxTableRows + 1);
@@ -83,7 +85,9 @@ export async function runTui({ fetchRemote = true } = {}) {
       visible.forEach((snap, offset) => {
         const idx = start + offset;
         const mark = snap.active ? "*" : " ";
-        const ident = snap.meta.email || (snap.meta.accountId ? snap.meta.accountId.slice(0, 12) : "-");
+        const ident =
+          snap.meta.email ||
+          (snap.meta.accountId ? snap.meta.accountId.slice(0, 12) : "-");
         const plan = snap.usage?.planType || snap.meta.planClaim || "-";
         const pCell = formatWindowCell(snap.usage?.primary, 6);
         const sCell = formatWindowCell(snap.usage?.secondary, 6);
@@ -93,7 +97,9 @@ export async function runTui({ fetchRemote = true } = {}) {
         const color = rowColor(snap, stCell);
         const selStyle = idx === selected ? ANSI.reverse : "";
         const bold = snap.active ? ANSI.bold : "";
-        lines.push(`${selStyle}${bold}${color}${pad(rawLine, cols)}${ANSI.reset}`);
+        lines.push(
+          `${selStyle}${bold}${color}${pad(rawLine, cols)}${ANSI.reset}`,
+        );
       });
     }
 
@@ -225,12 +231,10 @@ export async function runTui({ fetchRemote = true } = {}) {
         const cur = snaps[selected];
         busy = true;
         try {
-          if (!cur.active) {
-            message = `Switching to '${cur.name}'...`;
-            render();
-            await withStoreLock(() => switchTo(cur.name));
-          }
-          finish(key.sequence === "R" ? ["resume", "--last"] : []);
+          finish({
+            selectedProfile: cur.name,
+            resumeOnStart: key.sequence === "R",
+          });
         } catch (err) {
           busy = false;
           message = `Switch failed: ${err.message}`;

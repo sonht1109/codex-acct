@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 
 export function codexHome() {
   const raw = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
@@ -35,11 +35,14 @@ export function profileAuthPath(name) {
   return path.join(profilesDir(), name, "auth.json");
 }
 
-export function validateName(name) {
+export function validateName(name, { allowBackup = false } = {}) {
   if (!name || !/^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$/.test(name)) {
     throw new Error(
       "Account name must use letters, digits, '.', '_', or '-' (max 64 chars).",
     );
+  }
+  if (!allowBackup && name.startsWith("_unsaved_")) {
+    throw new Error("The _unsaved_ prefix is reserved for backups.");
   }
   return name;
 }
@@ -53,7 +56,7 @@ export function ensureStore() {
   fs.chmodSync(pdir, 0o700);
 }
 
-function isPidAlive(pid) {
+export function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
@@ -63,46 +66,91 @@ function isPidAlive(pid) {
   }
 }
 
-export async function withStoreLock(fn) {
-  ensureStore();
-  const lockPath = path.join(storeDir(), ".lock");
+// The directory name publishes its owner atomically. A stale marker can be
+// removed without accidentally removing a new owner's lock.
+function registerOwner(root, kind) {
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  const dir = fs.mkdtempSync(path.join(root, `${kind}-${process.pid}-`));
+  return () => fs.rmdirSync(dir);
+}
 
-  let acquired = false;
-  for (let attempt = 0; attempt < 2; attempt++) {
+function otherOwner(root, kind) {
+  if (!fs.existsSync(root)) return null;
+  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+    const [type, owner] = entry.name.split("-");
+    if (!entry.isDirectory() || type !== kind || !/^\d+$/.test(owner)) continue;
+    const pid = Number(owner);
+    if (pid === process.pid) continue;
+    if (isPidAlive(pid)) return pid;
     try {
-      const fd = fs.openSync(lockPath, "wx", 0o600);
-      fs.writeSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }));
-      fs.closeSync(fd);
-      acquired = true;
-      break;
+      fs.rmdirSync(path.join(root, entry.name));
     } catch (err) {
-      if (!err || err.code !== "EEXIST") throw err;
-      const existing = readJsonSafe(lockPath);
-      if (existing && isPidAlive(existing.pid)) {
-        throw new Error(
-          `Another codex-acct process (pid ${existing.pid}) holds the lock.`,
-        );
-      }
-      // Remove stale lock from a dead process.
-      try {
-        fs.unlinkSync(lockPath);
-      } catch {
-        // Ignore race.
-      }
+      if (err.code !== "ENOENT") throw err;
     }
   }
-  if (!acquired) {
-    throw new Error("Could not acquire codex-acct lock. Try again.");
-  }
+  return null;
+}
 
+function homeLocks() {
+  return path.join(codexHome(), ".codex-acct-locks");
+}
+
+export function sessionCount() {
+  const root = homeLocks();
+  if (!fs.existsSync(root)) return 0;
+  return fs.readdirSync(root).filter((name) => {
+    const match = /^run-(\d+)-/.exec(name);
+    return match && isPidAlive(Number(match[1]));
+  }).length;
+}
+
+export async function withStoreLock(fn) {
+  ensureStore();
+  // Different stores may use one live login, and vice versa.
+  return withWriterLock([homeLocks(), path.join(storeDir(), "locks")], fn);
+}
+
+export async function withWriterLock(roots, fn) {
+  // Two terminals can register at the same time. Back off only on contention,
+  // never retry a callback which might already have changed state.
+  for (let attempt = 0; ; attempt++) {
+    const releases = [];
+    let pid;
+    try {
+      for (const dir of roots) {
+        releases.push(registerOwner(dir, "writer"));
+        pid = otherOwner(dir, "writer");
+        if (pid) break;
+      }
+      if (!pid) return await fn();
+    } finally {
+      for (const release of releases.reverse()) release();
+    }
+    if (attempt >= 20) {
+      throw new Error(
+        `Another codex-acct process (pid ${pid}) holds the lock.`,
+      );
+    }
+    await delay(10 + Math.random() * 30);
+  }
+}
+
+export async function withSession(fn) {
+  const release = await withStoreLock(() => registerOwner(homeLocks(), "run"));
   try {
     return await fn();
   } finally {
-    try {
-      fs.unlinkSync(lockPath);
-    } catch {
-      // Ignore cleanup error.
-    }
+    release();
+  }
+}
+
+// Called under the writer lock before touching the daemon or login.
+function requireIdleHome() {
+  const pid = otherOwner(homeLocks(), "run");
+  if (pid) {
+    throw new Error(
+      `Another codex-acct session (pid ${pid}) is using this Codex home. Close it before changing accounts.`,
+    );
   }
 }
 
@@ -243,7 +291,9 @@ export function listProfileNames() {
     .readdirSync(pdir, { withFileTypes: true })
     .filter(
       (d) =>
-        d.isDirectory() && fs.existsSync(path.join(pdir, d.name, "auth.json")),
+        d.isDirectory() &&
+        !d.name.startsWith("_unsaved_") &&
+        fs.existsSync(path.join(pdir, d.name, "auth.json")),
     )
     .map((d) => d.name)
     .sort();
@@ -299,61 +349,45 @@ export function getCooldownSec(name, state = null) {
 }
 
 export function sameAccountIdentity(a, b) {
-  if (!a || !b) return false;
-  const aEmail = a.email || "";
-  const bEmail = b.email || "";
-  const aAccount = a.accountId || "";
-  const bAccount = b.accountId || "";
-  const aUser = a.userId || "";
-  const bUser = b.userId || "";
-  // Different emails are different logins, even in one shared workspace account.
-  if (aEmail && bEmail && aEmail !== bEmail) return false;
-  if (aAccount && bAccount && aAccount !== bAccount) return false;
-  if (aUser && bUser && aUser !== bUser) return false;
-  return Boolean(
-    (aEmail && bEmail && aEmail === bEmail) ||
-    (aAccount && bAccount && aAccount === bAccount) ||
-    (aUser && bUser && aUser === bUser),
-  );
+  if (!a?.accountId || a.accountId !== b?.accountId) return false;
+  if (a.email && b.email && a.email !== b.email) return false;
+  // Match both the workspace and the member. Legacy records without member
+  // IDs need a matching email within the same workspace.
+  if (a.userId || b.userId) return Boolean(a.userId && a.userId === b.userId);
+  return Boolean(a.email && a.email === b.email);
 }
 
 export function findProfileByMeta(meta) {
-  if (!meta) return null;
-  for (const name of listProfileNames()) {
-    if (sameAccountIdentity(meta, parseAuthMeta(profileAuthPath(name))))
-      return name;
-  }
-  return null;
+  const matches = listProfileNames().filter((name) =>
+    sameAccountIdentity(meta, parseAuthMeta(profileAuthPath(name))),
+  );
+  if (matches.length === 1) return matches[0];
+  const recorded = getRecordedActive();
+  return matches.includes(recorded) ? recorded : null;
 }
 
 export function detectActiveProfile() {
   const live = liveAuthPath();
-  const recorded = getRecordedActive();
-  const names = listProfileNames();
-  if (!fs.existsSync(live)) {
-    return recorded && names.includes(recorded) ? recorded : null;
-  }
-  const liveMeta = parseAuthMeta(live);
+  const meta = parseAuthMeta(live);
+  return meta.accessToken ? findProfileByMeta(meta) : null;
+}
 
-  if (recorded && names.includes(recorded)) {
-    if (
-      sameAccountIdentity(liveMeta, parseAuthMeta(profileAuthPath(recorded)))
-    ) {
-      return recorded;
-    }
+export function checkActiveProfile(expected) {
+  if (activeForLaunch() !== expected) {
+    throw new Error(
+      "The active login changed. Stopped without switching accounts.",
+    );
   }
+}
 
-  for (const name of names) {
-    const pm = parseAuthMeta(profileAuthPath(name));
-    if (pm.email && liveMeta.email && pm.email === liveMeta.email) return name;
+export function activeForLaunch() {
+  const name = detectActiveProfile();
+  if (!name && fs.existsSync(liveAuthPath())) {
+    throw new Error(
+      "Unrecognized live login. Save it or explicitly select a saved profile first.",
+    );
   }
-
-  for (const name of names) {
-    const pm = parseAuthMeta(profileAuthPath(name));
-    if (sameAccountIdentity(liveMeta, pm)) return name;
-  }
-
-  return recorded && names.includes(recorded) ? recorded : null;
+  return name;
 }
 
 export function findCodexBin() {
@@ -383,37 +417,28 @@ export function daemonCmd(action) {
   return res.status === 0;
 }
 
-export function syncLiveBack(expectedActive) {
+function syncLiveBack() {
   const live = liveAuthPath();
-  if (!fs.existsSync(live)) return null;
-  const liveMeta = parseAuthMeta(live);
-
-  const matchesProfile = (name) => {
-    if (!name || !fs.existsSync(profileAuthPath(name))) return false;
-    return sameAccountIdentity(liveMeta, parseAuthMeta(profileAuthPath(name)));
-  };
-
-  const preferred = expectedActive || detectActiveProfile();
-  if (matchesProfile(preferred)) {
-    atomicCopySecret(live, profileAuthPath(preferred));
-    return preferred;
+  const current = detectActiveProfile();
+  if (current) {
+    atomicCopySecret(live, profileAuthPath(current));
+    return;
   }
 
-  for (const name of listProfileNames()) {
-    if (name.startsWith("_unsaved_")) continue;
-    if (matchesProfile(name)) {
-      atomicCopySecret(live, profileAuthPath(name));
-      return name;
-    }
-  }
+  const root = path.join(storeDir(), "backups");
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  const dir = fs.mkdtempSync(path.join(root, `_unsaved_${Date.now()}-`));
+  atomicCopySecret(live, path.join(dir, "auth.json"));
+}
 
-  // Keep untracked login so rotated OAuth tokens are never lost.
-  const backupName = `_unsaved_${Math.floor(Date.now() / 1000)}`;
-  const backupDir = path.join(profilesDir(), backupName);
-  fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
-  fs.chmodSync(backupDir, 0o700);
-  atomicCopySecret(live, path.join(backupDir, "auth.json"));
-  return backupName;
+function checkedLogin(file) {
+  const meta = parseAuthMeta(file);
+  if (!meta.accessToken || !meta.accountId || (!meta.userId && !meta.email)) {
+    throw new Error(
+      "Cannot identify this Codex login. Sign in again before saving or switching.",
+    );
+  }
+  return meta;
 }
 
 export function saveCurrent(name) {
@@ -424,6 +449,17 @@ export function saveCurrent(name) {
       `No active login found at ${live}. Run 'codex login' first.`,
     );
   }
+  const meta = checkedLogin(live);
+  const existing = profileAuthPath(name);
+  if (
+    fs.existsSync(existing) &&
+    !sameAccountIdentity(meta, parseAuthMeta(existing))
+  ) {
+    throw new Error(
+      `Profile '${name}' belongs to a different login. Pick another name.`,
+    );
+  }
+  requireIdleHome();
   const pdir = path.join(profilesDir(), name);
   fs.mkdirSync(pdir, { recursive: true, mode: 0o700 });
   fs.chmodSync(pdir, 0o700);
@@ -434,232 +470,32 @@ export function saveCurrent(name) {
   return parseAuthMeta(dest);
 }
 
-const MAX_SESSION_META_LINE_BYTES = 4 * 1024 * 1024;
-
-function collectRolloutFiles(rootDir) {
-  const out = [];
-  if (!fs.existsSync(rootDir)) return out;
-  const stack = [rootDir];
-  while (stack.length > 0) {
-    const dir = stack.pop();
-    let entries;
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      if (entry.isSymbolicLink()) continue;
-      const fullPath = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        stack.push(fullPath);
-      } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-        out.push(fullPath);
-      }
-    }
-  }
-  return out;
-}
-
-function readFirstLine(filePath) {
-  let fd;
-  try {
-    fd = fs.openSync(filePath, "r");
-    const chunks = [];
-    let total = 0;
-    const buf = Buffer.allocUnsafe(65536);
-    while (total < MAX_SESSION_META_LINE_BYTES) {
-      const n = fs.readSync(fd, buf, 0, buf.length, total);
-      if (n <= 0) return null;
-      const nlOffset = buf.indexOf(0x0a, 0);
-      if (nlOffset >= 0 && nlOffset < n) {
-        chunks.push(Buffer.from(buf.subarray(0, nlOffset)));
-        total += nlOffset;
-        const lineBuf = Buffer.concat(chunks, total);
-        const trimCr =
-          lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d ? 1 : 0;
-        const byteLen = lineBuf.length - trimCr;
-        if (byteLen <= 0) return null;
-        return {
-          text: lineBuf.subarray(0, byteLen).toString("utf8"),
-          byteLen,
-        };
-      }
-      chunks.push(Buffer.from(buf.subarray(0, n)));
-      total += n;
-    }
-    return null;
-  } catch {
-    return null;
-  } finally {
-    if (fd !== undefined) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // Ignore close error.
-      }
-    }
-  }
-}
-
-function syncRolloutSessionMeta(filePath, targetMeta) {
-  const first = readFirstLine(filePath);
-  if (!first) return;
-
-  let obj;
-  try {
-    obj = JSON.parse(first.text);
-  } catch {
-    return;
-  }
-  if (
-    !obj ||
-    obj.type !== "session_meta" ||
-    !obj.payload ||
-    typeof obj.payload !== "object"
-  ) {
-    return;
-  }
-
-  const payload = obj.payload;
-  const hasAccountScoped =
-    "account_scoped" in payload && payload.account_scoped !== false;
-  const acctDiffers = Boolean(
-    targetMeta.accountId &&
-    "creator_account_id" in payload &&
-    payload.creator_account_id !== targetMeta.accountId,
-  );
-  const userDiffers = Boolean(
-    targetMeta.userId &&
-    "creator_user_id" in payload &&
-    payload.creator_user_id !== targetMeta.userId,
-  );
-  if (!hasAccountScoped && !acctDiffers && !userDiffers) return;
-
-  // Keep the first line at the exact same byte length so SQLite rollout offsets stay valid.
-  const buildCandidate = (updateCreators) => {
-    const nextPayload = { ...payload };
-    delete nextPayload.account_scoped;
-    if (updateCreators) {
-      if (targetMeta.accountId && "creator_account_id" in nextPayload) {
-        nextPayload.creator_account_id = targetMeta.accountId;
-      }
-      if (targetMeta.userId && "creator_user_id" in nextPayload) {
-        nextPayload.creator_user_id = targetMeta.userId;
-      }
-    }
-    return JSON.stringify({ ...obj, payload: nextPayload });
-  };
-
-  let chosen = buildCandidate(true);
-  let diff = first.byteLen - Buffer.byteLength(chosen, "utf8");
-  if (diff < 0 && hasAccountScoped) {
-    chosen = buildCandidate(false);
-    diff = first.byteLen - Buffer.byteLength(chosen, "utf8");
-  }
-  if (diff < 0) return;
-
-  const outBuf = Buffer.from(chosen + " ".repeat(diff), "utf8");
-  if (outBuf.length !== first.byteLen) return;
-
-  let fd;
-  try {
-    fd = fs.openSync(filePath, "r+");
-    fs.writeSync(fd, outBuf, 0, outBuf.length, 0);
-  } catch {
-    // Soft failure: skip locked or unwritable rollout files.
-  } finally {
-    if (fd !== undefined) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // Ignore close error.
-      }
-    }
-  }
-}
-
-export function syncThreadHistoryOwner(targetMeta) {
-  if (process.env.CODEX_ACCT_NO_SYNC_THREADS === "1") return;
-  if (!targetMeta || (!targetMeta.accountId && !targetMeta.userId)) return;
-
-  const home = codexHome();
-  if (!fs.existsSync(home)) return;
-
-  const dbFiles = fs
-    .readdirSync(home)
-    .filter((f) => /^state_\d+\.sqlite$/.test(f))
-    .map((f) => path.join(home, f));
-
-  for (const dbPath of dbFiles) {
-    let db;
-    try {
-      db = new DatabaseSync(dbPath);
-      db.exec("PRAGMA busy_timeout = 1000;");
-      const cols = new Set(
-        db
-          .prepare("PRAGMA table_info(threads)")
-          .all()
-          .map((row) => row.name),
-      );
-      const sets = [];
-      const wheres = [];
-      const setParams = [];
-      const whereParams = [];
-      if (cols.has("creator_account_id") && targetMeta.accountId) {
-        sets.push("creator_account_id = ?");
-        setParams.push(targetMeta.accountId);
-        wheres.push("creator_account_id IS NOT ?");
-        whereParams.push(targetMeta.accountId);
-      }
-      if (cols.has("creator_user_id") && targetMeta.userId) {
-        sets.push("creator_user_id = ?");
-        setParams.push(targetMeta.userId);
-        wheres.push("creator_user_id IS NOT ?");
-        whereParams.push(targetMeta.userId);
-      }
-      if (sets.length > 0) {
-        db.prepare(
-          `UPDATE threads SET ${sets.join(", ")} WHERE ${wheres.join(" OR ")}`,
-        ).run(...setParams, ...whereParams);
-      }
-    } catch {
-      // Soft failure: never block account switching if state DB schema differs.
-    } finally {
-      if (db) {
-        try {
-          db.close();
-        } catch {
-          // Ignore close error.
-        }
-      }
-    }
-  }
-
-  for (const dirName of ["sessions", "archived_sessions"]) {
-    for (const filePath of collectRolloutFiles(path.join(home, dirName))) {
-      syncRolloutSessionMeta(filePath, targetMeta);
-    }
-  }
-}
-
-export function switchTo(targetName) {
+export function switchTo(targetName, expected) {
+  if (expected !== undefined) checkActiveProfile(expected);
   validateName(targetName);
   const targetPath = profileAuthPath(targetName);
   if (!fs.existsSync(targetPath)) {
     throw new Error(`Profile '${targetName}' does not exist.`);
   }
 
-  const targetMeta = parseAuthMeta(targetPath);
+  const targetMeta = checkedLogin(targetPath);
+  const live = liveAuthPath();
+  const active = parseAuthMeta(live);
+  if (active.accessToken && sameAccountIdentity(active, targetMeta)) {
+    if (detectActiveProfile() !== targetName) requireIdleHome();
+    // Codex may have rotated credentials. Never replace the live copy here.
+    atomicCopySecret(live, targetPath);
+    setRecordedActive(targetName);
+    return active;
+  }
+  requireIdleHome();
   const wasRunning = daemonIsRunning();
-  if (wasRunning) daemonCmd("stop");
+  if (wasRunning && !daemonCmd("stop")) {
+    throw new Error("Could not stop the Codex daemon. Login unchanged.");
+  }
   try {
-    const current = detectActiveProfile();
-    if (current !== targetName && fs.existsSync(liveAuthPath())) {
-      syncLiveBack(current);
-    }
-    atomicCopySecret(targetPath, liveAuthPath());
-    syncThreadHistoryOwner(targetMeta);
+    if (fs.existsSync(live)) syncLiveBack();
+    atomicCopySecret(targetPath, live);
     setRecordedActive(targetName);
     clearCooldown(targetName);
   } finally {
@@ -670,6 +506,7 @@ export function switchTo(targetName) {
 
 export function addNewAccount(name, extraLoginArgs = []) {
   validateName(name);
+  requireIdleHome();
   if (fs.existsSync(profileAuthPath(name))) {
     throw new Error(
       `Profile '${name}' already exists. Remove it first or pick another name.`,
@@ -684,11 +521,12 @@ export function addNewAccount(name, extraLoginArgs = []) {
   const wasRunning = daemonIsRunning();
   let stashPath = null;
 
-  if (wasRunning) daemonCmd("stop");
+  if (wasRunning && !daemonCmd("stop")) {
+    throw new Error("Could not stop the Codex daemon. Login unchanged.");
+  }
   try {
     if (fs.existsSync(live)) {
-      const current = detectActiveProfile();
-      syncLiveBack(current);
+      syncLiveBack();
       stashPath = path.join(
         storeDir(),
         `.stash-auth-${process.pid}-${Date.now()}`,
@@ -704,13 +542,12 @@ export function addNewAccount(name, extraLoginArgs = []) {
       throw new Error("Login did not complete. Restored previous account.");
     }
 
+    const meta = checkedLogin(live);
     const pdir = path.join(profilesDir(), name);
     fs.mkdirSync(pdir, { recursive: true, mode: 0o700 });
     fs.chmodSync(pdir, 0o700);
     const dest = path.join(pdir, "auth.json");
     atomicCopySecret(live, dest);
-    const meta = parseAuthMeta(dest);
-    syncThreadHistoryOwner(meta);
     setRecordedActive(name);
     clearCooldown(name);
     return meta;
@@ -732,8 +569,12 @@ export function addNewAccount(name, extraLoginArgs = []) {
 }
 
 export function removeProfile(name) {
-  validateName(name);
-  const pdir = path.join(profilesDir(), name);
+  validateName(name, { allowBackup: true });
+  requireIdleHome();
+  let pdir = path.join(profilesDir(), name);
+  if (name.startsWith("_unsaved_") && !fs.existsSync(pdir)) {
+    pdir = path.join(storeDir(), "backups", name);
+  }
   if (!fs.existsSync(pdir)) {
     throw new Error(`Profile '${name}' does not exist.`);
   }

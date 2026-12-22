@@ -3,21 +3,29 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  detectActiveProfile,
+  explicitSessionId,
+  interactiveSessionId,
+  isLocalSession,
+  recoveryOptions,
+} from "./session.mjs";
+import { hookHealth } from "./doctor.mjs";
+import { createMonitor } from "./monitor.mjs";
+import {
+  activeForLaunch,
+  checkActiveProfile,
   findCodexBin,
-  findProfileByMeta,
+  sameAccountIdentity,
   liveAuthPath,
   markCooldown,
   parseAuthMeta,
-  profileAuthPath,
+  sessionCount,
+  withSession,
   switchTo,
-  syncThreadHistoryOwner,
   withStoreLock,
 } from "./store.mjs";
 import {
   collectSnapshots,
   earliestResetInfo,
-  fetchUsage,
   formatDuration,
   formatStatusCell,
   isUsageLimited,
@@ -73,35 +81,23 @@ function readNewLogChunk(logPath, offset) {
   }
 }
 
-// Codex reads ~/.codex/auth.json while it runs, so a mid-session account switch
-// changes the account it uses. Resolve that account for limit checks.
-function resolveEffectiveAccount(attempt) {
-  const live = liveAuthPath();
-  if (fs.existsSync(live)) {
-    const meta = parseAuthMeta(live);
-    if (meta.accessToken) {
-      return { name: findProfileByMeta(meta) || attempt.name, meta };
+// Another program can still change the login outside the wrapper's locks.
+async function verifyActiveLimited(attempt, recentCleanText, urgent) {
+  const meta = parseAuthMeta(liveAuthPath());
+  if (!sameAccountIdentity(meta, attempt.meta)) {
+    return { changed: true };
+  }
+  if (meta.accessToken) {
+    const usage = await attempt.monitor.read(meta, urgent);
+    if (!sameAccountIdentity(parseAuthMeta(liveAuthPath()), attempt.meta)) {
+      return { changed: true };
     }
-  }
-  if (attempt.name && fs.existsSync(profileAuthPath(attempt.name))) {
-    return {
-      name: attempt.name,
-      meta: parseAuthMeta(profileAuthPath(attempt.name)),
-    };
-  }
-  return { name: attempt.name, meta: attempt.meta };
-}
-
-async function verifyActiveLimited(attempt, recentCleanText) {
-  const effective = resolveEffectiveAccount(attempt);
-  if (effective.meta.accessToken) {
-    const usage = await fetchUsage(effective.meta);
     if (usage.ok) {
       return {
         limited: isUsageLimited(usage),
         resetSec: usageResetSeconds(usage),
         confirmedByApi: true,
-        name: effective.name,
+        name: attempt.name,
       };
     }
   }
@@ -110,7 +106,7 @@ async function verifyActiveLimited(attempt, recentCleanText) {
     limited: STRICT_BANNER_RE.test(recentCleanText),
     resetSec: 1800,
     confirmedByApi: false,
-    name: effective.name,
+    name: attempt.name,
   };
 }
 
@@ -151,15 +147,30 @@ function spawnInteractiveAttempt(
   fs.chmodSync(tmpDir, 0o700);
   const logPath = path.join(tmpDir, "session.log");
   fs.writeFileSync(logPath, "", { mode: 0o600 });
+  const sessionDir = path.join(tmpDir, "threads");
+  fs.mkdirSync(sessionDir, { mode: 0o700 });
+  // A shared daemon inherits the environment of its first launcher, which
+  // could deliver hook events for a different terminal to this attempt.
+  const local = isLocalSession(codexArgs);
+  const args =
+    local && !codexArgs.includes("--no-daemon")
+      ? ["--no-daemon", ...codexArgs]
+      : codexArgs;
+  const options = {
+    stdio: "inherit",
+    env: { ...process.env, CODEX_ACCT_SESSION_DIR: local ? sessionDir : "" },
+  };
 
   let child;
   if (scriptBin) {
-    const cmdStr = [codexBin, ...codexArgs].map(shellQuote).join(" ");
-    child = spawn(scriptBin, ["-q", "-e", "-f", "-c", cmdStr, logPath], {
-      stdio: "inherit",
-    });
+    const cmdStr = [codexBin, ...args].map(shellQuote).join(" ");
+    child = spawn(
+      scriptBin,
+      ["-q", "-e", "-f", "-c", cmdStr, logPath],
+      options,
+    );
   } else {
-    child = spawn(codexBin, codexArgs, { stdio: "inherit" });
+    child = spawn(codexBin, args, options);
   }
 
   let logOffset = 0;
@@ -168,15 +179,36 @@ function spawnInteractiveAttempt(
   let limitTriggered = null;
   let encryptedContentHit = false;
   let closed = false;
+  let warned = false;
+  let monitorError = false;
 
-  const triggerVerify = async (sourceText) => {
+  const triggerVerify = async (sourceText, urgent = false) => {
     if (verifying || limitTriggered || closed) return;
     verifying = true;
     try {
-      const verdict = await verifyActiveLimited(attempt, sourceText);
-      if (verdict.limited && !closed) {
+      const verdict = await verifyActiveLimited(attempt, sourceText, urgent);
+      if (closed) return;
+      monitorError = false;
+      // A quota reading is shared. It is not permission to interrupt all
+      // the terminals using this login.
+      if (verdict.limited && (warned || sessionCount() > 1)) {
+        if (!warned) {
+          console.error(
+            "\n[codex-acct] Shared account limit reached. Other wrapped sessions are active. Leaving the login and running work unchanged.",
+          );
+          warned = true;
+        }
+        return;
+      }
+      if (verdict.confirmedByApi && !verdict.limited) warned = false;
+      if (verdict.changed || verdict.limited) {
         limitTriggered = verdict;
         await stopChildGracefully(child);
+      }
+    } catch (err) {
+      if (!monitorError && !closed) {
+        console.error(`[codex-acct] Usage monitor unavailable: ${err.message}`);
+        monitorError = true;
       }
     } finally {
       verifying = false;
@@ -194,17 +226,20 @@ function spawnInteractiveAttempt(
           encryptedContentHit = true;
         }
         if (TRIGGER_LIMIT_RE.test(text)) {
-          void triggerVerify(recentText);
+          void triggerVerify(recentText, true);
         }
       }, 400)
     : null;
 
   const pollTimer =
     pollIntervalMs > 0
-      ? setInterval(() => {
-          if (closed || limitTriggered) return;
-          void triggerVerify(recentText);
-        }, pollIntervalMs)
+      ? setInterval(
+          () => {
+            if (closed || limitTriggered) return;
+            void triggerVerify(recentText);
+          },
+          Math.min(pollIntervalMs, 400),
+        )
       : null;
 
   return new Promise((resolve) => {
@@ -224,14 +259,27 @@ function spawnInteractiveAttempt(
       // Catch limits that occurred right before Codex exited.
       if (
         !limitTriggered &&
+        !warned &&
         ((code ?? 0) !== 0 || TRIGGER_LIMIT_RE.test(recentText))
       ) {
-        const verdict = await verifyActiveLimited(attempt, recentText);
-        if (verdict.limited) {
+        const verdict = await verifyActiveLimited(
+          attempt,
+          recentText,
+          true,
+        ).catch(() => ({ limited: false }));
+        if (verdict.changed || (verdict.limited && sessionCount() === 1)) {
           limitTriggered = verdict;
         }
       }
 
+      let sessionId = null;
+      try {
+        if (local && limitTriggered) {
+          sessionId = interactiveSessionId(sessionDir, codexArgs);
+        }
+      } catch {
+        // Missing attempt metadata must never select a different thread.
+      }
       try {
         fs.rmSync(tmpDir, { recursive: true, force: true });
       } catch {
@@ -240,6 +288,7 @@ function spawnInteractiveAttempt(
 
       resolve({
         code: code ?? 1,
+        sessionId,
         limitTriggered,
         encryptedContentHit,
       });
@@ -276,25 +325,46 @@ export function notifyAllLimited(
   }
 }
 
-export async function runAutoSession({
+export function runAutoSession(options = {}) {
+  const pollIntervalMs = Math.floor((options.pollIntervalSec ?? 20) * 1000);
+  return withSession(async () => {
+    const monitor = createMonitor(pollIntervalMs);
+    try {
+      return await runInteractive({ ...options, pollIntervalMs, monitor });
+    } finally {
+      await monitor.close();
+    }
+  });
+}
+
+async function runInteractive({
   initialArgs = [],
   resumeOnStart = false,
-  keepCurrentOnStart = false,
+  selectedProfile = null,
   forceStart = false,
   continuePrompt = "Continue from where you stopped.",
-  pollIntervalSec = 20,
+  pollIntervalMs,
+  monitor,
 } = {}) {
   const codexBin = findCodexBin();
   if (!codexBin) {
     throw new Error("'codex' binary not found in PATH.");
   }
 
-  const snaps = await collectSnapshots({ fetchRemote: true });
+  if (selectedProfile) {
+    await withStoreLock(() => switchTo(selectedProfile));
+  }
+  let active = activeForLaunch();
+  const snaps = await collectSnapshots({
+    fetchRemote: true,
+    readActive: monitor.read,
+  });
+  checkActiveProfile(active);
   if (snaps.length === 0) {
     throw new Error("No saved accounts. Run 'codex-acct save <name>' first.");
   }
 
-  if (!keepCurrentOnStart) {
+  if (!selectedProfile) {
     const current = snaps.find((s) => s.active);
     const currentHealthy = current && scoreAccount(current)[0] < 3;
 
@@ -309,7 +379,8 @@ export async function runAutoSession({
         return 0;
       }
       if (!best.active) {
-        const meta = await withStoreLock(() => switchTo(best.name));
+        const meta = await withStoreLock(() => switchTo(best.name, active));
+        active = best.name;
         console.error(
           `[codex-acct] Auto-selected '${best.name}' (${whoLabel(meta)}).`,
         );
@@ -317,40 +388,30 @@ export async function runAutoSession({
     }
   }
 
-  const live = liveAuthPath();
-  if (fs.existsSync(live)) {
-    syncThreadHistoryOwner(parseAuthMeta(live));
-  }
-
   const tried = new Set();
   let currentArgs = resumeOnStart
     ? ["resume", "--last", ...initialArgs]
     : [...initialArgs];
-  let forkRetried = false;
-  const pollIntervalMs = Math.max(0, Math.floor(pollIntervalSec * 1000));
   const usePtyWrapper =
     Boolean(process.stdin.isTTY && process.stdout.isTTY) ||
     process.env.CODEX_ACCT_FORCE_PTY === "1";
 
-  while (true) {
-    let active = detectActiveProfile();
-    if (!active) {
-      const freshSnaps = await collectSnapshots({ fetchRemote: true });
-      const nxt = pickBestAccount(freshSnaps, tried);
-      if (!nxt) {
-        notifyAllLimited(freshSnaps, "No available account left.");
-        return 0;
-      }
-      await withStoreLock(() => switchTo(nxt.name));
-      active = nxt.name;
+  if (isLocalSession(currentArgs) && !explicitSessionId(currentArgs)) {
+    const hook = hookHealth(initialArgs);
+    if (hook.status !== "ok") {
+      console.error(
+        `[codex-acct] ${hook.message} Automatic interactive recovery may be unavailable.`,
+      );
     }
+  }
 
-    const liveAuth = liveAuthPath();
+  if (!active) throw new Error("No active Codex profile.");
+  while (true) {
+    checkActiveProfile(active);
     const attempt = {
       name: active,
-      meta: parseAuthMeta(
-        fs.existsSync(liveAuth) ? liveAuth : profileAuthPath(active),
-      ),
+      meta: parseAuthMeta(liveAuthPath()),
+      monitor,
     };
     const res = await spawnInteractiveAttempt(codexBin, currentArgs, {
       pollIntervalMs,
@@ -358,20 +419,24 @@ export async function runAutoSession({
       attempt,
     });
 
-    if (res.encryptedContentHit && !forkRetried) {
-      forkRetried = true;
+    if (res.encryptedContentHit && (res.code !== 0 || res.limitTriggered)) {
       console.error(
-        "\n[codex-acct] Cross-account resume hit invalid_encrypted_content. Retrying with 'codex fork --last'...",
+        "\n[codex-acct] Codex reported invalid_encrypted_content. Reopen the original account or start a new thread with a handoff you approve.",
       );
-      currentArgs = ["fork", "--last"];
-      continue;
+      return res.code || 1;
     }
 
     if (!res.limitTriggered) {
       return res.code;
     }
 
-    const limitName = res.limitTriggered.name || attempt.name;
+    checkActiveProfile(active);
+    if (res.limitTriggered.changed) {
+      throw new Error(
+        "The live login changed during the session. Recovery stopped.",
+      );
+    }
+    const limitName = active;
     tried.add(limitName);
     await withStoreLock(() =>
       markCooldown(limitName, res.limitTriggered.resetSec || 1800),
@@ -387,13 +452,20 @@ export async function runAutoSession({
       return 0;
     }
 
-    const meta = await withStoreLock(() => switchTo(nxt.name));
+    if (!res.sessionId) {
+      console.error(
+        "\n[codex-acct] Could not identify a single local session. Stopped before switching. Check the SessionStart hook or select the conversation manually.",
+      );
+      return res.code || 1;
+    }
+
+    const options = recoveryOptions(initialArgs);
+    const meta = await withStoreLock(() => switchTo(nxt.name, active));
+    active = nxt.name;
     console.error(
       `\n[codex-acct] '${limitName}' hit limit -> switched to '${nxt.name}' (${whoLabel(meta)}). Resuming session...\n`,
     );
-    forkRetried = false;
-    currentArgs = continuePrompt
-      ? ["resume", "--last", continuePrompt]
-      : ["resume", "--last"];
+    currentArgs = ["resume", res.sessionId, ...options];
+    if (continuePrompt) currentArgs.push(continuePrompt);
   }
 }
