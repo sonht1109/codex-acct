@@ -2105,6 +2105,81 @@ setTimeout(() => process.exit(0), 10000);
   }
 });
 
+test("a killed Codex leaves no terminal modes, old reports or raw input", async (t) => {
+  const probe = spawnSync("script", ["--version"], { encoding: "utf8" });
+  if (!/\butil-linux\b/.test(probe.stdout ?? "")) return t.skip("no PTY");
+  const { root, storeDir, env, bin } = wrapperFixture(
+    t,
+    '#!/bin/sh\nstty raw -echo\nprintf \'\\033[?1049h%b\\033[?1003h\\033[>9uCODEX_UI\' "$LEAVE_ALT"\n: > "$FLAG_FILE"\nexec sleep 15\n',
+  );
+  env.FLAG_FILE = path.join(root, "started");
+  const { server, url } = await startMockUsageServer(() => ({
+    rate_limit: { allowed: !fs.existsSync(env.FLAG_FILE) },
+  }));
+  t.after(() => server.close());
+  env.CODEX_ACCT_USAGE_URL = url;
+
+  const command =
+    '"$NODE_BIN" "$ACCT_BIN" auto --poll 1; printf READY; IFS= read -r line; echo "GOT[$line]"';
+  for (const { alt, plain, leave } of [
+    { alt: true, plain: false, leave: "\x1b[?1049l" },
+    // A second 1049l could move the cursor to an old position.
+    { alt: false, plain: false, leave: "" },
+    { alt: false, plain: true, leave: "\x1b7\x1b[?1049l\x1b8" },
+  ]) {
+    env.LEAVE_ALT = alt ? "" : "\\033[?1049l";
+    fs.rmSync(env.FLAG_FILE, { force: true });
+    fs.rmSync(path.join(storeDir, "state.json"), { force: true });
+    if (plain) {
+      fs.writeFileSync(path.join(bin, "script"), "#!/bin/sh\nexit 9\n", {
+        mode: 0o755,
+      });
+    }
+    const term = spawn("/usr/bin/script", ["-qefc", command, "/dev/null"], {
+      env: {
+        ...env,
+        SHELL: "/bin/sh",
+        NODE_BIN: process.execPath,
+        ACCT_BIN: BIN,
+      },
+    });
+    t.after(() => term.kill());
+    let screen = "";
+    let replied = false;
+    let typed = false;
+    term.stdout.on("data", (data) => {
+      screen += data.toString("utf8");
+      if (!replied && screen.includes("\x1b[5n")) {
+        replied = true;
+        // The cleanup must also end if the terminal does not reply.
+        const reply = plain ? "" : "\x1b[0n";
+        term.stdin.write(`\x1b[<35;74;40M\x1b[9;5:3u${reply}`);
+        setTimeout(() => term.stdin.write("\x1b[<35;74;40M"), 50);
+      }
+      if (!typed && screen.includes("READY")) {
+        typed = true;
+        term.stdin.write("typed\n");
+      }
+    });
+    const timer = setTimeout(() => term.kill(), 15_000);
+    await once(term, "close");
+    clearTimeout(timer);
+
+    const label = JSON.stringify({ alt, plain, screen });
+    const after = screen.slice(screen.indexOf("CODEX_UI"));
+    assert.ok(screen.includes("CODEX_UI"), label);
+    assert.ok(after.includes("\x1b[?1003l"), label);
+    assert.ok(after.includes("\x1b[<1u"), label);
+    assert.equal(after.includes("\x1b[?1049l"), leave !== "", label);
+    assert.ok(after.includes(`${leave}\x1b[?2026l`), label);
+    assert.ok(after.indexOf("\x1b[?1003l") < after.indexOf("STOPPED:"), label);
+    assert.doesNotMatch(after, /35;74;40M|9;5:3u/, label);
+    // In raw mode, the lines end without a carriage return.
+    assert.match(after, /STOPPED:[^\n]*\r\n/, label);
+    assert.match(after, /GOT\[typed\]/, label);
+  }
+});
+
 test("another terminal cannot change a shared login while a wrapped child is running", async () => {
   const { root, env, codexDir, storeDir } = makeEnv();
   const { server, url } = await startMockUsageServer({});

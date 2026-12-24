@@ -20,6 +20,7 @@ import { hasPtySupport } from "./pty.mjs";
 import { hookHealth } from "./doctor.mjs";
 import { createMonitor } from "./monitor.mjs";
 import { onStopSignal } from "./signals.mjs";
+import { saveTerminal } from "./terminal.mjs";
 import {
   activeForLaunch,
   checkActiveProfile,
@@ -155,7 +156,13 @@ function superviseChild(child) {
     else forceStop();
   }
 
-  return { stop, exit: exit.finally(() => clearTimeout(killTimer)) };
+  return {
+    stop,
+    exit: exit.finally(() => clearTimeout(killTimer)),
+    get stopping() {
+      return stopping;
+    },
+  };
 }
 
 // A killed wrapper cannot remove its terminal log. The next one does it.
@@ -221,6 +228,7 @@ async function runAttempt(
     env: { ...process.env, CODEX_ACCT_SESSION_DIR: local ? sessionDir : "" },
   };
 
+  const restoreTerminal = saveTerminal(logPath);
   let child;
   if (usePtyWrapper) {
     const cmdStr = [codexBin, ...args].map(shellQuote).join(" ");
@@ -388,6 +396,10 @@ async function runAttempt(
     clearInterval(threadTimer);
     clearInterval(logTimer);
     clearInterval(pollTimer);
+    // After a normal exit, Codex has already restored the terminal.
+    if (supervised.stopping || code !== 0) {
+      await restoreTerminal({ clear: supervised.stopping });
+    }
   }
   if (interrupt.exitCode) return null;
 
